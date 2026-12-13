@@ -3,11 +3,14 @@ package server
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -15,6 +18,7 @@ import (
 	"github.com/xirang-grid/xirang/internal/domain"
 	"github.com/xirang-grid/xirang/internal/enrollment"
 	"github.com/xirang-grid/xirang/internal/identity"
+	"github.com/xirang-grid/xirang/internal/interactive"
 	"github.com/xirang-grid/xirang/internal/jobspec"
 	"github.com/xirang-grid/xirang/internal/jobtemplate"
 	"github.com/xirang-grid/xirang/internal/scheduler"
@@ -39,18 +43,8 @@ func registerQueueRoutes(mux *http.ServeMux, queues QueueManager, adminToken str
 	}))
 	mux.HandleFunc("PUT /api/v1/queues/{name}", requireAuthenticated(adminToken, func(writer http.ResponseWriter, request *http.Request) {
 		var payload struct {
-			Weight                  int32                 `json:"weight"`
-			MaxConcurrent           int32                 `json:"maxConcurrent"`
-			MaxConcurrentPerProject int32                 `json:"maxConcurrentPerProject"`
-			ResourceQuota           domain.ResourceVector `json:"resourceQuota"`
-			ProjectResourceQuota    domain.ResourceVector `json:"projectResourceQuota"`
-			Backfill                *bool                 `json:"backfill"`
-			AllowPreemption         bool                  `json:"allowPreemption"`
-			Preemptible             bool                  `json:"preemptible"`
-			PreemptionGraceSeconds  int32                 `json:"preemptionGraceSeconds"`
-			MaxPreemptionsPerJob    int32                 `json:"maxPreemptionsPerJob"`
-			MaxRecommendedScaleOut  int32                 `json:"maxRecommendedScaleOut"`
-			ElasticityBudget        domain.ResourceVector `json:"elasticityBudget"`
+			domain.QueuePolicy
+			Backfill *bool `json:"backfill"`
 		}
 		if err := decodeJSON(writer, request, &payload); err != nil {
 			writeError(writer, err)
@@ -60,14 +54,10 @@ func registerQueueRoutes(mux *http.ServeMux, queues QueueManager, adminToken str
 		if payload.Backfill != nil {
 			backfill = *payload.Backfill
 		}
-		policy, err := queues.PutQueuePolicy(request.Context(), domain.QueuePolicy{
-			Name: request.PathValue("name"), Weight: payload.Weight, MaxConcurrent: payload.MaxConcurrent,
-			MaxConcurrentPerProject: payload.MaxConcurrentPerProject, ResourceQuota: payload.ResourceQuota,
-			ProjectResourceQuota: payload.ProjectResourceQuota, Backfill: backfill,
-			AllowPreemption: payload.AllowPreemption, Preemptible: payload.Preemptible,
-			PreemptionGraceSeconds: payload.PreemptionGraceSeconds, MaxPreemptionsPerJob: payload.MaxPreemptionsPerJob,
-			MaxRecommendedScaleOut: payload.MaxRecommendedScaleOut, ElasticityBudget: payload.ElasticityBudget,
-		})
+		input := payload.QueuePolicy
+		input.Name = request.PathValue("name")
+		input.Backfill = backfill
+		policy, err := queues.PutQueuePolicy(request.Context(), input)
 		if err != nil {
 			writeError(writer, err)
 			return
@@ -140,7 +130,7 @@ func registerJobTemplateRoutes(mux *http.ServeMux, templates JobTemplateManager,
 	}))
 }
 
-func registerJobRoutes(mux *http.ServeMux, jobs JobManager, builds BuildManager, shared SharedSpaceManager, access *identity.AccessService, adminToken string) {
+func registerJobRoutes(mux *http.ServeMux, jobs JobManager, builds BuildManager, shared SharedSpaceManager, access *identity.AccessService, terminals *interactive.Controller, adminToken string) {
 	mux.HandleFunc("GET /api/v1/jobs", requireAuthenticated(adminToken, func(writer http.ResponseWriter, request *http.Request) {
 		limit := 100
 		if raw := request.URL.Query().Get("limit"); raw != "" {
@@ -166,6 +156,27 @@ func registerJobRoutes(mux *http.ServeMux, jobs JobManager, builds BuildManager,
 			writeError(writer, err)
 			return
 		}
+		switch request.URL.Query().Get("view") {
+		case "", "full":
+		case "summary":
+			summaries := make([]domain.Job, len(items))
+			for i, item := range items {
+				item.StdoutTail, item.StderrTail = "", ""
+				if item.Allocation != nil {
+					alloc := *item.Allocation
+					alloc.Members = append([]domain.AllocationMember(nil), alloc.Members...)
+					for j := range alloc.Members {
+						alloc.Members[j].StdoutTail, alloc.Members[j].StderrTail = "", ""
+					}
+					item.Allocation = &alloc
+				}
+				summaries[i] = item
+			}
+			items = summaries
+		default:
+			writeError(writer, fmt.Errorf("%w: invalid job list view", scheduler.ErrInvalidJob))
+			return
+		}
 		writeJSON(writer, http.StatusOK, map[string]any{"items": items})
 	}))
 	resolveApplication := func(ctx context.Context, payload *submitJobRequest) error {
@@ -184,9 +195,41 @@ func registerJobRoutes(mux *http.ServeMux, jobs JobManager, builds BuildManager,
 		payload.ArtifactVariants = variants
 		return nil
 	}
-	submitOne := func(request *http.Request, payload submitJobRequest) (domain.Job, error) {
+	mux.HandleFunc("POST /api/v1/jobs/script/cpu-preview", requireAuthenticated(adminToken, func(w http.ResponseWriter, r *http.Request) {
+		var input struct {
+			Script string `json:"script"`
+		}
+		if err := decodeJSON(w, r, &input); err != nil {
+			writeError(w, err)
+			return
+		}
+		spec, err := jobspec.Parse(strings.NewReader(input.Script))
+		if err != nil {
+			writeError(w, fmt.Errorf("%w: %v", scheduler.ErrInvalidJob, err))
+			return
+		}
+		payload := jobRequestFromScript(spec)
+		if err := resolveApplication(r.Context(), &payload); err != nil {
+			writeError(w, err)
+			return
+		}
+		planner, ok := jobs.(interface {
+			PreviewCPUSharing(context.Context, domain.TaskSpec) ([]scheduler.CPUPlacementWarning, error)
+		})
+		if !ok {
+			writeJSON(w, http.StatusOK, map[string]any{"items": []scheduler.CPUPlacementWarning{}})
+			return
+		}
+		warnings, err := planner.PreviewCPUSharing(r.Context(), payload.taskSpec())
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": warnings})
+	}))
+	prepare := func(request *http.Request, payload submitJobRequest) (scheduler.SubmitRequest, error) {
 		if err := resolveApplication(request.Context(), &payload); err != nil {
-			return domain.Job{}, err
+			return scheduler.SubmitRequest{}, err
 		}
 		principal := requestPrincipal(request)
 		projectID, groupID := payload.ProjectID, ""
@@ -200,17 +243,17 @@ func registerJobRoutes(mux *http.ServeMux, jobs JobManager, builds BuildManager,
 				defer groupQuotaMu.Unlock()
 				policy, groupErr := access.ResolveUserGroupPolicy(request.Context(), principal.GroupIDs)
 				if groupErr != nil {
-					return domain.Job{}, groupErr
+					return scheduler.SubmitRequest{}, groupErr
 				}
 				if policy.Disabled {
-					return domain.Job{}, fmt.Errorf("%w: one or more user groups are temporarily disabled", identity.ErrForbidden)
+					return scheduler.SubmitRequest{}, fmt.Errorf("%w: one or more user groups are temporarily disabled", identity.ErrForbidden)
 				}
 				active, listErr := jobs.ListActiveForOwner(request.Context(), principalIdentity(principal))
 				if listErr != nil {
-					return domain.Job{}, listErr
+					return scheduler.SubmitRequest{}, listErr
 				}
 				if err := enforceGroupQuota(policy, active, payload.Resources); err != nil {
-					return domain.Job{}, err
+					return scheduler.SubmitRequest{}, err
 				}
 				groupID, policyGroupIDs = policy.PrimaryGroupID, policy.GroupIDs
 				storageQuotaBytes, maxJobTimeoutSeconds = policy.StorageQuotaBytes, policy.MaxJobTimeoutSeconds
@@ -222,50 +265,54 @@ func registerJobRoutes(mux *http.ServeMux, jobs JobManager, builds BuildManager,
 		}
 		effectiveTimeout, timeoutErr := effectiveJobTimeoutSeconds(payload.TimeoutSeconds, maxJobTimeoutSeconds, principal.Role == "admin")
 		if timeoutErr != nil {
-			return domain.Job{}, timeoutErr
+			return scheduler.SubmitRequest{}, timeoutErr
 		}
 		payload.TimeoutSeconds = effectiveTimeout
-		job, err := jobs.Submit(request.Context(), scheduler.SubmitRequest{
-			OwnerID: principalIdentity(principal), OwnerName: principal.DisplayName, GroupID: groupID, PolicyGroupIDs: policyGroupIDs,
+		return scheduler.SubmitRequest{
+			QueueAuthority: &domain.QueueAuthority{AccountID: principal.UserID, Admin: principal.Role == "admin", TokenID: principal.TokenID, AuthMethod: principal.AuthMethod, ExpiresAt: principal.CredentialExpiresAt},
+			OwnerID:        principalIdentity(principal), OwnerName: principal.DisplayName, GroupID: groupID, PolicyGroupIDs: policyGroupIDs,
 			ProjectID: projectID, Queue: payload.Queue, Priority: payload.Priority, MaxAttempts: payload.MaxAttempts,
 			StorageQuotaBytes: storageQuotaBytes,
 			ArrayID:           payload.ArrayID, ArrayIndex: payload.ArrayIndex, ArraySize: payload.ArraySize,
 			Dependencies: payload.Dependencies, AllowCrossOwnerDependencies: principal.Role == "admin",
-			Task: domain.TaskSpec{
-				Artifact: payload.Artifact, Application: payload.Application, ArtifactVariants: payload.ArtifactVariants,
-				Arguments: payload.Arguments, WorkingDirectory: payload.WorkingDirectory,
-				Environment: payload.Environment, Resources: payload.Resources,
-				Placement: domain.Placement{
-					RequiredArchitecture: payload.RequiredArchitecture, RequiredNodeID: payload.RequiredNodeID, RequiredLabels: payload.RequiredLabels,
-					RequiredTopology: payload.RequiredTopology, ExcludedNodeIDs: payload.ExcludedNodeIDs,
-					Tolerations: payload.Tolerations, PreferredZone: payload.PreferredZone, MinimumNetworkBits: payload.MinimumNetworkBits,
-					CPUSet: payload.CPUSet, NUMANodes: payload.NUMANodes,
-				},
-				Parallel: payload.Parallel,
-				Timeout:  time.Duration(payload.TimeoutSeconds) * time.Second,
-			},
-		})
-		return job, err
+			Task: payload.taskSpec(),
+		}, nil
 	}
 	mux.HandleFunc("POST /api/v1/jobs/script", requireAuthenticated(adminToken, func(writer http.ResponseWriter, request *http.Request) {
 		var input struct {
-			Script string `json:"script"`
+			Script    string `json:"script"`
+			RequestID string `json:"requestId,omitempty"`
 		}
 		if err := decodeJSON(writer, request, &input); err != nil {
 			writeError(writer, err)
 			return
+		}
+		if len(input.RequestID) > 128 || strings.ContainsAny(input.RequestID, "\x00\r\n") {
+			writeError(writer, scheduler.ErrInvalidJob)
+			return
+		}
+		fingerprint := sha256.Sum256([]byte(input.Script))
+		digest := hex.EncodeToString(fingerprint[:])
+		if prior, ok := jobs.(interface {
+			ReplaySubmission(context.Context, string, string, string) ([]domain.Job, error)
+		}); ok && input.RequestID != "" {
+			owner := principalIdentity(requestPrincipal(request))
+			created, err := prior.ReplaySubmission(request.Context(), owner, input.RequestID, digest)
+			if err != nil {
+				writeError(writer, err)
+				return
+			}
+			if len(created) > 0 {
+				writeScriptReceipt(writer, created)
+				return
+			}
 		}
 		spec, err := jobspec.Parse(strings.NewReader(input.Script))
 		if err != nil {
 			writeError(writer, fmt.Errorf("%w: %v", scheduler.ErrInvalidJob, err))
 			return
 		}
-		base := submitJobRequest{
-			ProjectID: spec.ProjectID, Queue: spec.Queue, Priority: spec.Priority, MaxAttempts: spec.MaxAttempts,
-			Artifact: spec.Artifact, Application: spec.Application, Arguments: spec.Arguments, WorkingDirectory: spec.WorkingDirectory,
-			Environment: spec.Environment, Resources: spec.Resources, RequiredArchitecture: spec.Artifact.Architecture,
-			Parallel: spec.Parallel, TimeoutSeconds: int64(spec.Timeout.Seconds()), Dependencies: spec.Dependencies,
-		}
+		base := jobRequestFromScript(spec)
 		if err := resolveApplication(request.Context(), &base); err != nil {
 			writeError(writer, err)
 			return
@@ -305,7 +352,7 @@ func registerJobRoutes(mux *http.ServeMux, jobs JobManager, builds BuildManager,
 			}
 			planTask := domain.TaskSpec{Artifact: base.Artifact, Application: base.Application, ArtifactVariants: base.ArtifactVariants,
 				Arguments: base.Arguments, WorkingDirectory: base.WorkingDirectory, Environment: base.Environment,
-				Resources: base.Resources, Parallel: base.Parallel}
+				Resources: base.Resources, Parallel: base.Parallel, Placement: domain.Placement{MinimumNetworkBits: base.MinimumNetworkBits}}
 			pinnedNodes, err = planner.PlanBatch(request.Context(), planTask, len(items), spec.BatchNodes)
 			if err != nil {
 				writeError(writer, err)
@@ -331,38 +378,57 @@ func registerJobRoutes(mux *http.ServeMux, jobs JobManager, builds BuildManager,
 			}
 			arrayID = prefix + hex.EncodeToString(value)
 		}
-		created := make([]domain.Job, 0, len(indices))
+		baseRequest, err := prepare(request, base)
+		if err != nil {
+			writeError(writer, err)
+			return
+		}
+		candidates := slices.Clone(pinnedNodes)
+		slices.Sort(candidates)
+		candidates = slices.Compact(candidates)
+		submissions := make([]scheduler.SubmitRequest, 0, len(indices))
 		for _, index := range indices {
-			payload := base
-			payload.Arguments = append([]string(nil), base.Arguments...)
-			payload.ArrayID, payload.ArrayIndex = arrayID, index
-			if len(spec.ArrayIndices) > 0 || len(items) > 0 {
-				payload.ArraySize = int32(len(indices))
+			child := baseRequest
+			child.Task.Arguments = slices.Clone(base.Arguments)
+			if arrayID != "" {
+				child.ArrayID = arrayID
+				child.ArrayIndex = index
+				child.ArraySize = int32(len(indices))
+				child.BatchConcurrency = spec.BatchConcurrency
 			}
 			if len(items) > 0 {
 				if spec.BatchArgument != "" {
-					payload.Arguments = append(payload.Arguments, spec.BatchArgument)
+					child.Task.Arguments = append(child.Task.Arguments, spec.BatchArgument)
 				}
-				payload.Arguments = append(payload.Arguments, items[index])
-				payload.RequiredNodeID = pinnedNodes[index]
+				child.Task.Arguments = append(child.Task.Arguments, items[index])
+				child.Task.Placement.BatchCandidates = candidates
+				child.Task.Placement.PreferredNodeID = pinnedNodes[index]
+				// Join only after validating the original relative path.
+				if base.WorkingDirectory != "" && (path.IsAbs(base.WorkingDirectory) || path.Clean(base.WorkingDirectory) != base.WorkingDirectory || base.WorkingDirectory == ".." || strings.HasPrefix(base.WorkingDirectory, "../")) {
+					writeError(writer, scheduler.ErrInvalidJob)
+					return
+				}
+				child.Task.WorkingDirectory = path.Join(base.WorkingDirectory, arrayID, fmt.Sprintf("item-%04d", index))
 			}
-			job, err := submitOne(request, payload)
-			if err != nil {
-				writeError(writer, err)
-				return
-			}
-			created = append(created, job)
+			submissions = append(submissions, child)
 		}
-		if len(spec.ArrayIndices) == 0 && len(items) == 0 {
-			writeJSON(writer, http.StatusCreated, created[0])
+		var created []domain.Job
+		if batcher, ok := jobs.(interface {
+			SubmitBatch(context.Context, []scheduler.SubmitRequest, string, string) ([]domain.Job, error)
+		}); ok && (arrayID != "" || input.RequestID != "") {
+			created, err = batcher.SubmitBatch(request.Context(), submissions, input.RequestID, digest)
+		} else if len(submissions) == 1 && input.RequestID == "" {
+			var job domain.Job
+			job, err = jobs.Submit(request.Context(), submissions[0])
+			created = []domain.Job{job}
+		} else {
+			err = fmt.Errorf("%w: transactional submission unavailable", scheduler.ErrInvalidJob)
+		}
+		if err != nil {
+			writeError(writer, err)
 			return
 		}
-		response := map[string]any{"arrayId": arrayID, "items": created}
-		if len(items) > 0 {
-			response["batchId"] = arrayID
-			response["nodePlan"] = pinnedNodes
-		}
-		writeJSON(writer, http.StatusCreated, response)
+		writeScriptReceipt(writer, created)
 	}))
 	mux.HandleFunc("POST /api/v1/jobs", requireAuthenticated(adminToken, func(writer http.ResponseWriter, request *http.Request) {
 		var payload submitJobRequest
@@ -370,7 +436,12 @@ func registerJobRoutes(mux *http.ServeMux, jobs JobManager, builds BuildManager,
 			writeError(writer, err)
 			return
 		}
-		job, err := submitOne(request, payload)
+		submission, err := prepare(request, payload)
+		if err != nil {
+			writeError(writer, err)
+			return
+		}
+		job, err := jobs.Submit(request.Context(), submission)
 		if err != nil {
 			writeError(writer, err)
 			return
@@ -410,8 +481,10 @@ func registerJobRoutes(mux *http.ServeMux, jobs JobManager, builds BuildManager,
 		writer.Header().Set("X-Accel-Buffering", "no")
 		writer.WriteHeader(http.StatusOK)
 		lastUpdate := time.Time{}
+		var lastLogBytes int64 = -1
 		send := func(current domain.Job) bool {
-			if !current.UpdatedAt.After(lastUpdate) {
+			logBytes := current.RetainedLogBytes()
+			if !current.UpdatedAt.After(lastUpdate) && logBytes == lastLogBytes {
 				return true
 			}
 			encoded, err := json.Marshal(current)
@@ -421,7 +494,7 @@ func registerJobRoutes(mux *http.ServeMux, jobs JobManager, builds BuildManager,
 			if _, err := fmt.Fprintf(writer, "event: logs\ndata: %s\n\n", encoded); err != nil {
 				return false
 			}
-			lastUpdate = current.UpdatedAt
+			lastUpdate, lastLogBytes = current.UpdatedAt, logBytes
 			flusher.Flush()
 			return true
 		}
@@ -466,6 +539,19 @@ func registerJobRoutes(mux *http.ServeMux, jobs JobManager, builds BuildManager,
 		}
 		if graceSeconds < 0 || graceSeconds > 300 {
 			writeError(writer, fmt.Errorf("%w: gracePeriodSeconds must be between 0 and 300", scheduler.ErrInvalidJob))
+			return
+		}
+		if existing.IsInteractive() {
+			if terminals == nil {
+				writeError(writer, interactive.ErrUnavailable)
+				return
+			}
+			job, err := terminals.Stop(request.Context(), requestPrincipal(request), existing.ID, true)
+			if err != nil {
+				writeError(writer, err)
+				return
+			}
+			writeJSON(writer, http.StatusAccepted, job)
 			return
 		}
 		job, err := jobs.Cancel(request.Context(), request.PathValue("id"), scheduler.CancelRequest{
@@ -521,10 +607,8 @@ func enforceGroupQuota(policy identity.EffectiveGroupPolicy, active []domain.Job
 		(quota.MemoryBytes > 0 && total.MemoryBytes > quota.MemoryBytes) {
 		return fmt.Errorf("%w: per-user active resource quota from the user group exceeded", scheduler.ErrQuotaExceeded)
 	}
-	for name, quantity := range total.Devices {
-		if quota.Devices[name] > 0 && quantity > quota.Devices[name] {
-			return fmt.Errorf("%w: per-user device quota from the user group exceeded", scheduler.ErrQuotaExceeded)
-		}
+	if _, _, exceeded := total.ExceededDeviceQuota(quota.Devices); exceeded {
+		return fmt.Errorf("%w: per-user device quota from the user group exceeded", scheduler.ErrQuotaExceeded)
 	}
 	return nil
 }
@@ -547,4 +631,47 @@ func effectiveJobTimeoutSeconds(requested, maximum int64, administrator bool) (i
 			formatPolicyDuration(requested), formatPolicyDuration(maximum))
 	}
 	return requested, nil
+}
+
+func jobRequestFromScript(spec jobspec.Spec) submitJobRequest {
+	return submitJobRequest{
+		ProjectID: spec.ProjectID, Queue: spec.Queue, Priority: spec.Priority, MaxAttempts: spec.MaxAttempts,
+		Artifact: spec.Artifact, Application: spec.Application, Arguments: spec.Arguments, WorkingDirectory: spec.WorkingDirectory,
+		Environment: spec.Environment, Resources: spec.Resources, RequiredArchitecture: spec.Artifact.Architecture,
+		Parallel: spec.Parallel, MinimumNetworkBits: spec.MinimumNetworkBits, TimeoutSeconds: int64(spec.Timeout.Seconds()), Dependencies: spec.Dependencies,
+	}
+}
+
+func (payload submitJobRequest) taskSpec() domain.TaskSpec {
+	return domain.TaskSpec{
+		Artifact: payload.Artifact, Application: payload.Application, ArtifactVariants: payload.ArtifactVariants,
+		Arguments: payload.Arguments, WorkingDirectory: payload.WorkingDirectory,
+		Environment: payload.Environment, Resources: payload.Resources,
+		Placement: domain.Placement{
+			RequiredArchitecture: payload.RequiredArchitecture, RequiredNodeID: payload.RequiredNodeID, RequiredLabels: payload.RequiredLabels,
+			RequiredTopology: payload.RequiredTopology, ExcludedNodeIDs: payload.ExcludedNodeIDs,
+			Tolerations: payload.Tolerations, PreferredZone: payload.PreferredZone, MinimumNetworkBits: payload.MinimumNetworkBits,
+			CPUSet: payload.CPUSet, NUMANodes: payload.NUMANodes,
+		},
+		Parallel: payload.Parallel,
+		Timeout:  time.Duration(payload.TimeoutSeconds) * time.Second,
+	}
+}
+
+func writeScriptReceipt(writer http.ResponseWriter, created []domain.Job) {
+	arrayID := created[0].ArrayID
+	if arrayID == "" {
+		writeJSON(writer, http.StatusCreated, created[0])
+		return
+	}
+	response := map[string]any{"arrayId": arrayID, "items": created}
+	if strings.HasPrefix(arrayID, "batch_") {
+		response["batchId"] = arrayID
+		plan := make([]string, len(created))
+		for i, job := range created {
+			plan[i] = job.Task.Placement.PreferredNodeID
+		}
+		response["nodePlan"] = plan
+	}
+	writeJSON(writer, http.StatusCreated, response)
 }

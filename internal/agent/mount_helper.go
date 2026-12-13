@@ -2,6 +2,7 @@ package agent
 
 import (
 	"bufio"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -19,6 +20,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/xirang-grid/xirang/internal/domain"
+	"github.com/xirang-grid/xirang/internal/ownerstorage"
+	"github.com/xirang-grid/xirang/internal/safefile"
 	"golang.org/x/sys/unix"
 )
 
@@ -32,9 +36,31 @@ func RunMountHelper(arguments []string) error {
 		return errors.New("usage: mount-helper <action> <id> [arguments]")
 	}
 	action, id := arguments[0], arguments[1]
+	if id == domain.BuildSpaceID && strings.HasPrefix(action, "file-") {
+		if len(arguments) < 8 {
+			return errors.New("shared Build files require an attributed file worker")
+		}
+		mode := arguments[len(arguments)-4]
+		if mode != "build-read" && mode != "build-write" {
+			return errors.New("invalid worker for the shared Build volume")
+		}
+		return launchOwnerFile(arguments)
+	}
 	if action == "stats" || action == "quota-set" || strings.HasPrefix(action, "file-") {
 		if err := requireExportedSharedRoot(id, arguments[2]); err != nil {
 			return err
+		}
+	}
+	if action == "file-list" && len(arguments) == 6 && arguments[3] == "visible" {
+		return listOwnerGuards(id, arguments[4], arguments[5], os.Stdout)
+	}
+	if action == "file-list" && len(arguments) == 5 && arguments[3] == "owners" {
+		return listOwnerGuards(id, arguments[4], "", os.Stdout)
+	}
+	if strings.HasPrefix(action, "file-") && len(arguments) >= 8 {
+		switch arguments[len(arguments)-4] {
+		case "owner", "build-read", "build-write", "public-read", "public-write":
+			return launchOwnerFile(arguments)
 		}
 	}
 	if strings.HasPrefix(action, "file-") {
@@ -47,17 +73,32 @@ func RunMountHelper(arguments []string) error {
 		}
 	}
 	switch action {
-	case "repath":
+	case "build-export-clients":
+		return syncBuildExportClients(id, arguments[2], arguments[3:])
+	case "owner-export-clients":
+		if id == domain.BuildSpaceID {
+			return errors.New("shared Build requires a managed Build export")
+		}
+		return syncOwnerExportClients(id, arguments[2], arguments[3:])
+	case "repath", "recover-mount":
 		return repathSharedMount(arguments)
 	case "quota-set":
-		if len(arguments) != 4 {
+		if len(arguments) != 4 && (len(arguments) != 6 || arguments[4] != "owner-local" || id == domain.BuildSpaceID) {
 			return errors.New("quota-set requires id, source path, and capacity in bytes")
 		}
 		limit, err := strconv.ParseUint(arguments[3], 10, 64)
 		if err != nil {
 			return err
 		}
-		return applySharedQuota(id, arguments[2], limit)
+		var ownerRoot *os.File
+		if len(arguments) == 6 {
+			ownerRoot, err = openSharedOwnerQuotaRoot(id, arguments[2], arguments[5])
+			if err != nil {
+				return err
+			}
+			defer ownerRoot.Close()
+		}
+		return applySharedQuota(id, arguments[2], limit, ownerRoot)
 	case "policy-authorize":
 		if len(arguments) != 3 || !safeMountPath(arguments[2]) {
 			return errors.New("policy-authorize requires id and a safe absolute path")
@@ -69,40 +110,82 @@ func RunMountHelper(arguments []string) error {
 		}
 		return updateSystemdSharedPathPolicy(id, arguments[2], false)
 	case "stats":
-		if len(arguments) != 3 || !safeMountPath(arguments[2]) {
+		if id == domain.BuildSpaceID && len(arguments) != 3 {
+			return errors.New("shared Build statistics require its registered source path")
+		}
+		if len(arguments) == 5 && arguments[3] == "personal-usage" {
+			root, err := openSharedOwnerQuotaRoot(id, arguments[2], arguments[4])
+			if err != nil {
+				return err
+			}
+			defer root.Close()
+			return writePersonalUsage(root, os.Stdout)
+		}
+		if len(arguments) == 5 && arguments[3] == "directory-usage" {
+			root, err := openSharedOwnerQuotaRoot(id, arguments[2], arguments[4])
+			if err != nil {
+				return err
+			}
+			defer root.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+			used, err := ownerDirectoryBytes(ctx, id, root)
+			if err != nil {
+				return err
+			}
+			return json.NewEncoder(os.Stdout).Encode(map[string]uint64{"usedBytes": used})
+		}
+		attach := len(arguments) == 6 && arguments[3] == "owner-attach"
+		native := attach || len(arguments) == 5 && (arguments[3] == "owner" || arguments[3] == "owner-local")
+		var ownerRoot *os.File
+		if native {
+			root, err := openSharedOwnerQuotaRoot(id, arguments[2], arguments[4])
+			if err != nil {
+				return err
+			}
+			defer root.Close()
+			if attach {
+				volume := domain.OwnerVolume{SpaceID: id, Generation: arguments[4], Source: true, LegacySourcePath: arguments[2]}
+				if err := verifyPreparedOwnerAttachment(root, volume, arguments[5]); err != nil {
+					return err
+				}
+			}
+			if err := verifyOwnerExport(ownerstorage.MountPath(id)); err != nil && !(arguments[3] != "owner" && errors.Is(err, os.ErrNotExist)) {
+				return err
+			}
+			ownerRoot = root
+		}
+		if !native && len(arguments) != 3 || !safeMountPath(arguments[2]) {
 			return errors.New("stats requires a safe absolute source path")
 		}
-		statistics, err := sharedFilesystemStatistics(arguments[2])
-		if err != nil {
-			return err
-		}
-		blockSize := uint64(statistics.Bsize)
-		total := statistics.Blocks * blockSize
-		available := statistics.Bavail * blockSize
-		used, err := directoryUsedBytes(arguments[2])
-		if err != nil {
-			return err
-		}
-		return json.NewEncoder(os.Stdout).Encode(struct {
-			UsedBytes      uint64 `json:"usedBytes"`
-			AvailableBytes uint64 `json:"availableBytes"`
-			TotalBytes     uint64 `json:"totalBytes"`
-			sharedQuotaObservation
-		}{used, available, total, inspectSharedQuota(id, arguments[2])})
+		return writeSharedCapacity(os.Stdout, id, arguments[2], ownerRoot)
 	case "prepare", "export":
+		if id == domain.BuildSpaceID {
+			return errors.New("shared Build cannot use a legacy all-squash export")
+		}
 		if len(arguments) != 3 || !safeMountPath(arguments[2]) {
 			return errors.New("prepare/export requires a safe absolute source path")
 		}
+		if action == "export" {
+			if err := CheckSharedExportTools(); err != nil {
+				return err
+			}
+			if err := checkNFSServerThreads("/proc/fs/nfsd/threads"); err != nil {
+				return err
+			}
+		}
 		mountRequired := false
+		subtreeCheck := false
 		if contents, err := readManagedSharedExport(id, arguments[2]); err == nil {
 			mountRequired = sharedExportRequiresMount(contents)
+			subtreeCheck = strings.Contains(contents, ",subtree_check)") || strings.Contains(contents, ",subtree_check,") ||
+				strings.Contains(contents, "*(subtree_check,")
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		if mountRequired {
-			if err := requireSharedSourceMount(arguments[2]); err != nil {
-				return err
-			}
+		mounted, err := checkSharedBackingMount(arguments[2], mountRequired)
+		if err != nil {
+			return err
 		}
 		uid, gid, err := taskIdentityIDs()
 		if err != nil {
@@ -125,20 +208,31 @@ func RunMountHelper(arguments []string) error {
 			if err := requireSharedSourceMount(arguments[2]); err != nil {
 				return err
 			}
-			mountRequired = true
 		}
 		path := filepath.Join("/etc/exports.d", "xirang-"+id+".exports")
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			return err
 		}
-		exportLine := sharedExportLine(id, arguments[2], uid, gid, mountRequired, nfsSource)
+		options := sharedExportOptions(id, uid, gid, mounted, nfsSource)
+		selector := ""
+		if subtreeCheck {
+			options = strings.Replace(options, ",no_subtree_check,", ",subtree_check,", 1)
+			selector = "*"
+		}
+		exportLine := fmt.Sprintf("%s *(%s)\n", arguments[2], options)
 		if err := writeMountConfiguration(path, []byte(exportLine)); err != nil {
 			return err
 		}
-		return runMountCommand("exportfs", "-ra")
+		return runMountCommand("exportfs", "-i", "-o", options, selector+":"+arguments[2])
 	case "unexport":
+		if id == domain.BuildSpaceID {
+			return errors.New("shared Build requires a managed Build export")
+		}
 		if len(arguments) != 3 || !safeMountPath(arguments[2]) {
 			return errors.New("unexport requires a safe absolute source path")
+		}
+		if _, err := fixedMountTool("exportfs"); err != nil {
+			return err
 		}
 		if err := os.Remove(filepath.Join("/etc/exports.d", "xirang-"+id+".exports")); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
@@ -149,6 +243,7 @@ func RunMountHelper(arguments []string) error {
 			return errors.New("mount requires id, source host, source path, and mount path")
 		}
 		source, target := nfsSource(arguments[2], arguments[3]), arguments[4]
+		options := managedNFSOptions(target)
 		mounted, err := matchingSharedMount(target, source)
 		if err != nil {
 			return err
@@ -161,9 +256,15 @@ func RunMountHelper(arguments []string) error {
 		if err != nil {
 			return err
 		}
-		directory.Close()
 		if !mounted {
-			if err := runMountCommand("mount", "-t", "nfs", "-o", "rw,hard,timeo=60,retrans=2", source, target); err != nil {
+			err = requireEmptyMountDirectory(directory)
+		}
+		directory.Close()
+		if err != nil {
+			return err
+		}
+		if !mounted {
+			if err := runMountCommand("mount", "-t", "nfs", "-o", options, source, target); err != nil {
 				return err
 			}
 		}
@@ -172,7 +273,7 @@ func RunMountHelper(arguments []string) error {
 		} else if !mounted {
 			return errors.New("requested NFS mount was not observed")
 		}
-		return putFSTab(id, source, target)
+		return putFSTab(id, source, target, options)
 	case "unmount":
 		if len(arguments) != 3 || !safeMountPath(arguments[2]) {
 			return errors.New("unmount requires id and mount path")
@@ -207,9 +308,16 @@ func RunMountHelper(arguments []string) error {
 		}
 		return updateSystemdSharedPathPolicy(id+"-mount", arguments[2], false)
 	case "file-list":
+		pages := len(arguments) == 5 && arguments[4] == "pages"
+		if pages {
+			arguments = arguments[:4]
+		}
 		root, relative, err := fileArguments(arguments, 4)
 		if err != nil {
 			return err
+		}
+		if pages {
+			return readSharedDirectory(root, relative, 128, func(page []sharedFileEntry) error { return json.NewEncoder(os.Stdout).Encode(page) })
 		}
 		result, err := listSharedDirectory(root, relative)
 		if err != nil {
@@ -229,11 +337,26 @@ func RunMountHelper(arguments []string) error {
 		_, err = io.Copy(os.Stdout, file)
 		return err
 	case "file-write":
-		if len(arguments) != 6 {
+		localCopy := len(arguments) == 7 && arguments[4] == "copy-from"
+		artifact := len(arguments) == 7 && !localCopy && (arguments[6] == "artifact" || arguments[6] == "executable")
+		if len(arguments) != 6 && !localCopy && !artifact {
 			return errors.New("file-write requires a file path, write mode, and byte limit")
 		}
 		root, relative, err := fileArguments(arguments[:4], 4)
 		mode := arguments[4]
+		var input io.Reader = os.Stdin
+		if localCopy && err == nil {
+			source, e := decodeRelativePath(arguments[6])
+			if e != nil || source == "" {
+				return errors.New("invalid copy source")
+			}
+			file, e := openSharedRegularFile(root, source)
+			if e != nil {
+				return e
+			}
+			defer file.Close()
+			input, mode = file, "create"
+		}
 		maximumBytes, limitErr := strconv.ParseInt(arguments[5], 10, 64)
 		if err != nil || limitErr != nil || maximumBytes < 1 || maximumBytes > 64<<30 || relative == "" || (mode != "create" && mode != "replace" && mode != "upsert") {
 			return errors.New("file-write requires a file path")
@@ -274,14 +397,21 @@ func RunMountHelper(arguments []string) error {
 		}
 		temporaryName := temporary.Name()
 		defer os.Remove(temporaryName)
-		written, copyErr := io.Copy(temporary, io.LimitReader(os.Stdin, maximumBytes+1))
+		written, copyErr := io.Copy(temporary, io.LimitReader(input, maximumBytes+1))
 		if copyErr != nil {
 			err = copyErr
 		} else if written > maximumBytes {
 			err = errors.New("file upload exceeds its storage quota or size limit")
 		}
 		if err == nil {
-			err = temporary.Chmod(0o660)
+			permissions := os.FileMode(0o660)
+			if artifact {
+				permissions = 0o440
+				if arguments[6] == "executable" {
+					permissions = 0o550
+				}
+			}
+			err = temporary.Chmod(permissions)
 		}
 		if err == nil {
 			uid, gid, identityErr := taskIdentityIDs()
@@ -299,7 +429,13 @@ func RunMountHelper(arguments []string) error {
 		}
 		temporaryLeaf := filepath.Base(temporaryName)
 		if mode == "create" {
-			return unix.Linkat(parentFD, temporaryLeaf, parentFD, leaf, 0)
+			if err := unix.Linkat(parentFD, temporaryLeaf, parentFD, leaf, 0); err != nil {
+				return err
+			}
+			if localCopy {
+				return json.NewEncoder(os.Stdout).Encode(written)
+			}
+			return nil
 		}
 		return unix.Renameat(parentFD, temporaryLeaf, parentFD, leaf)
 	case "file-mkdir":
@@ -347,7 +483,7 @@ func RunMountHelper(arguments []string) error {
 			return err
 		}
 		defer unix.Close(newParent)
-		return unix.Renameat2(oldParent, oldLeaf, newParent, newLeaf, unix.RENAME_NOREPLACE)
+		return safefile.RenameNewAt(oldParent, oldLeaf, newParent, newLeaf)
 	case "file-delete":
 		if len(arguments) < 5 || len(arguments) > 6 {
 			return errors.New("file-delete requires a path and delete mode")
@@ -384,8 +520,62 @@ func RunMountHelper(arguments []string) error {
 	}
 }
 
-func sharedExportLine(id, path string, uid, gid int, mountRequired, nfsSource bool) string {
-	options := ""
+// CheckSharedExportTools verifies server-side dependencies without starting
+// services. Client-only Agents require only the regular mount-check.
+func CheckSharedExportTools() error {
+	for _, name := range []string{"exportfs", "rpc.nfsd"} {
+		if _, err := fixedMountTool(name); err != nil {
+			return fmt.Errorf("NFS export source needs the host NFS server package: %w", err)
+		}
+	}
+	return nil
+}
+
+// A configured disk may be absent even on the first export attempt. Check
+// before creating directories or granting ACLs on the underlying filesystem.
+func checkSharedBackingMount(path string, previouslyRequired bool) (bool, error) {
+	_, present, err := readHostMount(path)
+	if err != nil || present {
+		return present, err
+	}
+	if previouslyRequired {
+		return false, errors.New("shared source filesystem is not mounted")
+	}
+	table, err := os.ReadFile("/etc/fstab")
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	if sharedMountInFSTab(table, path) {
+		return false, errors.New("configured shared source filesystem is not mounted")
+	}
+	return false, nil
+}
+
+func sharedMountInFSTab(table []byte, path string) bool {
+	for _, line := range strings.Split(string(table), "\n") {
+		entry, _, _ := strings.Cut(line, "#")
+		fields := strings.Fields(entry)
+		if len(fields) >= 3 && filepath.Clean(fields[1]) == path && fields[2] != "swap" {
+			return true
+		}
+	}
+	return false
+}
+
+func checkNFSServerThreads(path string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("check NFS server on shared source (start the host NFS server service): %w", err)
+	}
+	threads, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	if err != nil || threads < 1 {
+		return errors.New("NFS server has no active workers on shared source; start the host NFS server service")
+	}
+	return nil
+}
+
+func sharedExportOptions(id string, uid, gid int, mountRequired, nfsSource bool) string {
+	options := fmt.Sprintf("rw,sync,no_subtree_check,all_squash,anonuid=%d,anongid=%d", uid, gid)
 	if mountRequired || nfsSource {
 		options += ",mountpoint"
 	}
@@ -396,7 +586,7 @@ func sharedExportLine(id, path string, uid, gid int, mountRequired, nfsSource bo
 		digest := sha256.Sum256([]byte("xirang-nfs-reexport:" + id))
 		options += fmt.Sprintf(",fsid=%x-%x-%x-%x-%x", digest[:4], digest[4:6], digest[6:8], digest[8:10], digest[10:16])
 	}
-	return fmt.Sprintf("%s *(rw,sync,no_subtree_check,all_squash,anonuid=%d,anongid=%d%s)\n", path, uid, gid, options)
+	return options
 }
 
 const sharedPathPolicyDirectory = "/etc/xirang/shared-write-paths.d"
@@ -416,6 +606,11 @@ func updateSystemdSharedPathPolicy(id, path string, authorize bool) error {
 func writeSystemdSharedPathPolicy(policyDirectory, systemdDirectory, id, path string, authorize bool) error {
 	if !safeMountID(id) || !safeSharedPolicyPath(path) {
 		return errors.New("invalid shared path policy")
+	}
+	if authorize {
+		if err := validateSharedPolicyDirectory(path); err != nil {
+			return err
+		}
 	}
 	if err := os.MkdirAll(policyDirectory, 0o750); err != nil {
 		return err
@@ -480,7 +675,36 @@ func safeSharedPolicyPath(value string) bool {
 			return true
 		}
 	}
-	return false
+	// Administrators may select dedicated data roots
+	// in the shared-space panel. Never authorize an operating-system hierarchy.
+	root := strings.Split(strings.TrimPrefix(cleaned, "/"), "/")[0]
+	if strings.HasPrefix(root, ".") {
+		return false
+	}
+	switch root {
+	case "bin", "boot", "dev", "etc", "home", "lib", "lib32", "lib64", "libx32",
+		"lost+found", "opt", "proc", "root", "run", "sbin", "snap", "sys", "tmp", "usr", "var":
+		return false
+	}
+	return true
+}
+
+// Check existing components without following aliases into system directories.
+// Missing components are created later by the descriptor-relative mount helper.
+func validateSharedPolicyDirectory(path string) error {
+	for current := path; current != "/"; current = filepath.Dir(current) {
+		info, err := os.Lstat(current)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return errors.New("shared path policy requires real directories without symlinks")
+		}
+	}
+	return nil
 }
 
 func removeOwnedTree(target, targetRelative, encodedManifest string) error {
@@ -618,50 +842,16 @@ func cleanSharedRelativePath(value string) (string, error) {
 // Filesystem capacity remains available from Statfs, but it must not be
 // presented as the amount of data stored in one shared directory.
 func directoryUsedBytes(root string) (uint64, error) {
-	rootInfo, err := os.Stat(root)
+	dir, err := openSharedDirectory(root, "")
 	if err != nil {
 		return 0, err
 	}
-	rootStat, ok := rootInfo.Sys().(*syscall.Stat_t)
-	if !ok {
-		return 0, errors.New("directory size requires filesystem metadata")
-	}
-	var used uint64
-	err = filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if entry.Type()&os.ModeSymlink != 0 {
-			if entry.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		info, infoErr := entry.Info()
-		if infoErr != nil {
-			return infoErr
-		}
-		stat, statOK := info.Sys().(*syscall.Stat_t)
-		if statOK && stat.Dev != rootStat.Dev {
-			if info.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if !info.Mode().IsRegular() || info.Size() <= 0 {
-			return nil
-		}
-		size := uint64(info.Size())
-		if ^uint64(0)-used < size {
-			return errors.New("directory size exceeds uint64")
-		}
-		used += size
-		return nil
-	})
-	return used, err
+	defer dir.Close()
+	return directoryFileBytes(context.Background(), dir, "")
 }
 
 type sharedFileEntry struct {
+	Executable bool      `json:"executable,omitempty"`
 	Path       string    `json:"path"`
 	Name       string    `json:"name"`
 	Directory  bool      `json:"directory"`
@@ -802,35 +992,51 @@ func openSharedDirectory(root, relative string) (*os.File, error) {
 }
 
 func listSharedDirectory(root, relative string) ([]sharedFileEntry, error) {
+	var files []sharedFileEntry
+	err := readSharedDirectory(root, relative, -1, func(page []sharedFileEntry) error { files = page; return nil })
+	return files, err
+}
+
+func readSharedDirectory(root, relative string, size int, emit func([]sharedFileEntry) error) error {
 	directory, err := openSharedDirectory(root, relative)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer directory.Close()
-	entries, err := directory.ReadDir(-1)
-	if err != nil {
-		return nil, err
-	}
-	result := make([]sharedFileEntry, 0, len(entries))
-	for _, entry := range entries {
-		// The directory's display name can be relative to the share, not the
-		// process cwd. Resolve metadata against its pinned descriptor instead.
-		info, err := os.Lstat(filepath.Join(procDirectoryPath(int(directory.Fd())), entry.Name()))
-		if errors.Is(err, os.ErrNotExist) {
-			continue
+	for {
+		entries, err := directory.ReadDir(size)
+		if errors.Is(err, io.EOF) {
+			return nil
 		}
 		if err != nil {
-			return nil, err
+			return err
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			continue
+		result := make([]sharedFileEntry, 0, len(entries))
+		for _, entry := range entries {
+			// The directory's display name can be relative to the share, not the
+			// process cwd. Resolve metadata against its pinned descriptor instead.
+			info, err := os.Lstat(filepath.Join(procDirectoryPath(int(directory.Fd())), entry.Name()))
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if !info.IsDir() && !info.Mode().IsRegular() {
+				continue
+			}
+			result = append(result, sharedFileEntry{
+				Path: filepath.ToSlash(filepath.Join(relative, entry.Name())), Name: entry.Name(), Directory: info.IsDir(),
+				Executable: info.Mode().IsRegular() && info.Mode().Perm()&0111 != 0, SizeBytes: uint64(maxInt64(info.Size(), 0)), ModifiedAt: info.ModTime().UTC(), Owner: fileOwner(info),
+			})
 		}
-		result = append(result, sharedFileEntry{
-			Path: filepath.ToSlash(filepath.Join(relative, entry.Name())), Name: entry.Name(), Directory: info.IsDir(),
-			SizeBytes: uint64(maxInt64(info.Size(), 0)), ModifiedAt: info.ModTime().UTC(), Owner: fileOwner(info),
-		})
+		if err := emit(result); err != nil {
+			return err
+		}
+		if size < 0 {
+			return nil
+		}
 	}
-	return result, nil
 }
 
 func openSharedRegularFile(root, relative string) (*os.File, error) {
@@ -839,7 +1045,7 @@ func openSharedRegularFile(root, relative string) (*os.File, error) {
 		return nil, err
 	}
 	defer unix.Close(parent)
-	fd, err := openSharedAt(parent, leaf, unix.O_RDONLY|unix.O_CLOEXEC)
+	fd, err := openSharedAt(parent, leaf, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NONBLOCK)
 	if err != nil {
 		return nil, err
 	}
@@ -899,16 +1105,52 @@ func maxInt64(value, minimum int64) int64 {
 	return value
 }
 
-func putFSTab(id, source, target string) error {
+const defaultNFSOptions = "rw,hard,timeo=60,retrans=2"
+
+// The optional node policy pairs exact mountpoints with a tested transport count.
+func managedNFSOptions(target string) string {
+	policy, err := os.ReadFile("/etc/xirang/nfs-parallel-mounts")
+	if err != nil {
+		return defaultNFSOptions
+	}
+	for _, line := range strings.Split(string(policy), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 2 && fields[0] == target && (fields[1] == "4" || fields[1] == "8") {
+			return defaultNFSOptions + ",nconnect=" + fields[1]
+		}
+	}
+	return defaultNFSOptions
+}
+
+// Restore the transport count actually observed on the old mount if a path switch fails.
+func (mount hostMount) restoreNFSOptions() string {
+	for _, opt := range strings.Split(mount.options, ",") {
+		if value, found := strings.CutPrefix(opt, "nconnect="); found {
+			if n, err := strconv.Atoi(value); err == nil && n >= 1 && n <= 16 {
+				return fmt.Sprintf("%s,nconnect=%d", defaultNFSOptions, n)
+			}
+		}
+	}
+	return defaultNFSOptions
+}
+
+func putFSTab(id, source, target, options string) error {
 	encoded, err := os.ReadFile("/etc/fstab")
 	if err != nil {
 		return err
+	}
+	line := fmt.Sprintf("%s %s nfs %s,_netdev,nofail 0 0 # xirang:%s\n", source, target, options, id)
+	owned, err := ownedFSTabSource(encoded, id, target)
+	if err != nil && !errors.Is(err, errMissingManagedFSTab) {
+		return err
+	}
+	if owned == source && strings.Contains("\n"+string(encoded), "\n"+line) {
+		return nil
 	}
 	kept := withoutFSTabID(encoded, id)
 	if len(kept) > 0 && kept[len(kept)-1] != '\n' {
 		kept = append(kept, '\n')
 	}
-	line := fmt.Sprintf("%s %s nfs rw,hard,timeo=60,retrans=2,_netdev,nofail 0 0 # xirang:%s\n", source, target, id)
 	return writeMountConfiguration("/etc/fstab", append(kept, line...))
 }
 
@@ -966,29 +1208,38 @@ func withoutFSTabID(encoded []byte, id string) []byte {
 	return []byte(kept.String())
 }
 
+var errMissingManagedFSTab = errors.New("refusing to unmount without a matching XIRANG fstab entry")
+
 func ownedFSTabSource(encoded []byte, id, target string) (string, error) {
 	var source string
 	for _, line := range strings.Split(string(encoded), "\n") {
 		entry, comment, ok := strings.Cut(line, "#")
+		fields := strings.Fields(entry)
 		if !ok || strings.TrimSpace(comment) != "xirang:"+id {
+			if len(fields) > 1 && fields[1] == target {
+				return "", errors.New("shared mount target is also configured by another fstab entry")
+			}
 			continue
 		}
-		fields := strings.Fields(entry)
 		if len(fields) != 6 || fields[1] != target || (fields[2] != "nfs" && fields[2] != "nfs4") || source != "" {
 			return "", errors.New("shared mount fstab ownership is ambiguous or invalid")
 		}
 		source = fields[0]
 	}
 	if source == "" {
-		return "", errors.New("refusing to unmount without a matching XIRANG fstab entry")
+		return "", errMissingManagedFSTab
 	}
 	return source, nil
 }
 
-type hostMount struct{ source, kind string }
+type hostMount struct{ source, kind, options, root string }
 
 func readHostMount(target string) (hostMount, bool, error) {
-	file, err := os.Open("/proc/self/mountinfo")
+	return readNamespaceMount("/proc/self/mountinfo", target)
+}
+
+func readNamespaceMount(table, target string) (hostMount, bool, error) {
+	file, err := os.Open(table)
 	if err != nil {
 		return hostMount{}, false, err
 	}
@@ -1000,6 +1251,49 @@ func readHostMount(target string) (hostMount, bool, error) {
 // source; optional fields before the separator cannot shift that interpretation.
 // Request paths exclude whitespace and backslashes, hence need no proc unescape.
 func parseHostMount(reader io.Reader, target string) (hostMount, bool, error) {
+	return parseMountInfo(reader, target, "")
+}
+
+// A systemd ReadWritePaths bind can be hidden by an NFS mount that arrived
+// after the Agent started. Select the mount Linux actually resolves for I/O.
+// Privileged mount mutations continue to require an unambiguous host table.
+func readAgentMount(target string) (hostMount, bool, error) {
+	fd, err := unix.Open(target, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if errors.Is(err, unix.ENOENT) {
+		return hostMount{}, false, nil
+	}
+	if err != nil {
+		return hostMount{}, false, err
+	}
+	defer unix.Close(fd)
+	var stat unix.Statx_t
+	err = unix.Statx(fd, "", unix.AT_EMPTY_PATH|unix.AT_STATX_DONT_SYNC, unix.STATX_MNT_ID, &stat)
+	if errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EINVAL) || err == nil && stat.Mask&unix.STATX_MNT_ID == 0 {
+		return readHostMount(target)
+	}
+	if err != nil {
+		return hostMount{}, false, err
+	}
+	file, err := os.Open("/proc/self/mountinfo")
+	if err != nil {
+		return hostMount{}, false, err
+	}
+	defer file.Close()
+	visible, found, err := parseMountInfo(file, target, strconv.FormatUint(stat.Mnt_id, 10))
+	if err != nil || !found || visible.kind != "nfs" && visible.kind != "nfs4" {
+		return visible, found, err
+	}
+	host, present, err := readSystemMount(target)
+	if err != nil {
+		return hostMount{}, false, err
+	}
+	if present && host.source == visible.source && host.root != visible.root {
+		return hostMount{}, false, errors.New("visible NFS root differs from the host mount")
+	}
+	return visible, true, nil
+}
+
+func parseMountInfo(reader io.Reader, target, mountID string) (hostMount, bool, error) {
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, 4096), 1<<20)
 	var result hostMount
@@ -1010,13 +1304,13 @@ func parseHostMount(reader io.Reader, target string) (hostMount, bool, error) {
 		if !ok || len(before) < 6 || len(after) < 3 {
 			return hostMount{}, false, errors.New("invalid kernel mountinfo")
 		}
-		if before[4] != target {
+		if before[4] != target || mountID != "" && before[0] != mountID {
 			continue
 		}
 		if found {
 			return hostMount{}, false, errors.New("multiple mounts obscure the requested mountpoint")
 		}
-		result = hostMount{source: after[1], kind: after[0]}
+		result = hostMount{source: after[1], kind: after[0], options: after[2], root: before[3]}
 		found = true
 	}
 	return result, found, scanner.Err()

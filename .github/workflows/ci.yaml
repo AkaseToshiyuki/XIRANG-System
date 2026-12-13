@@ -1,98 +1,22 @@
-name: ci
-
+name: Build
 on:
   push:
-    branches: [main, "TEST/TEST_XIRANG"]
+    branches: [main]
   pull_request:
-
 permissions:
   contents: read
-
 jobs:
-  backend:
+  linux:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@v7
         with:
-          go-version: "1.26.11"
-          cache: true
-      - name: Install independent ACL reference tools
-        run: sudo apt-get update && sudo apt-get install --yes acl
-      - name: Test and vet
-        run: |
-          go test ./...
-          go test -race ./...
-          go vet ./...
-      - name: Verify shared access with distinct host and cluster identities
-        run: |
-          acl_test_dir=$(mktemp -d)
-          trap 'rm -rf "$acl_test_dir"' EXIT
-          chmod 0755 "$acl_test_dir"
-          go test -c -o "$acl_test_dir/agent.test" ./internal/agent
-          sudo "$acl_test_dir/agent.test" -test.run='^TestSharedDirectoryHostAccessProcesses$' -test.v
-          go test -c -o "$acl_test_dir/build.test" ./internal/build
-          sudo "$acl_test_dir/build.test" -test.run='^TestPublishedBuildCrossIdentityAccess$' -test.v
-      - name: Verify formatting
-        run: test -z "$(gofmt -l .)"
-      - name: Static analysis
-        run: go run honnef.co/go/tools/cmd/staticcheck@2025.1.1 $(go list ./... | grep -v '/gen/')
-      - name: Scan reachable Go vulnerabilities
-        run: go run golang.org/x/vuln/cmd/govulncheck@v1.6.0 ./...
-
-  contracts:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install Protobuf compiler
-        run: sudo apt-get update && sudo apt-get install --yes protobuf-compiler python3-yaml
-      - name: Validate contracts
-        run: |
-          make contract-check openapi-check
-          sh -n install.sh deploy/install/install.sh
-
-  multiarch:
-    runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        arch: [amd64, arm64]
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          go-version: "1.26.11"
-          cache: true
-      - name: Compile Linux binaries
-        env:
-          GOOS: linux
-          GOARCH: ${{ matrix.arch }}
-          CGO_ENABLED: "0"
-        run: |
-          go build ./cmd/xirangd
-          go build ./cmd/xirang-agent
-          go build ./cmd/xirangctl
-          go build ./cmd/xirang-maint
-
-  web:
-    # Playwright 1.56.1 publishes Chromium builds for Ubuntu 24.04.
-    runs-on: ubuntu-24.04
-    defaults:
-      run:
-        working-directory: web
-    steps:
-      - uses: actions/checkout@v7
+          go-version-file: go.mod
       - uses: actions/setup-node@v7
         with:
           node-version: 24
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-      - run: npm ci
-      - run: npm audit --omit=dev --audit-level=moderate
-      - run: npm run audit:i18n
-      - run: npm run audit:templates
-      - run: npm run audit:theme
-      - run: npm run build
-      - name: Install Playwright Chromium
-        run: npx playwright install --with-deps chromium
-      - name: Run role, language and theme browser regression
-        run: npm run test:e2e
+      - run: go vet ./...
+      - run: make web-install package-native

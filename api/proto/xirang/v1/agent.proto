@@ -34,6 +34,9 @@ message AgentMessage {
     HostHealthReport host_health = 23;
     HostEventBatch host_events = 24;
     SharedMountResult shared_mount_result = 25;
+    InteractiveUsage interactive_usage = 26;
+    InteractiveResourceInventory interactive_resources = 27;
+    WorkspaceUsage workspace_usage = 28;
   }
 }
 
@@ -61,7 +64,127 @@ message ControlMessage {
     SetBMCIdentify set_bmc_identify = 27;
     HostEventsCommitted host_events_committed = 28;
     SharedMountOperation shared_mount_operation = 29;
+    StartInteractive start_interactive = 30;
+    StopInteractive stop_interactive = 31;
+    GrantInteractive grant_interactive = 32;
+    InteractiveUsageCommitted interactive_usage_committed = 33;
+    ResizeInteractive resize_interactive = 34;
+    InteractiveUsageCommitted workspace_usage_committed = 35;
+    NodePowerCommand node_power = 36;
   }
+}
+
+// Durable interactive allocations use a separate lifecycle from browser PTYs
+// and batch assignments. All identity and capacity fields originate at the
+// controller; the node independently verifies its root-owned account mapping.
+message ManagedUnixIdentity {
+  string owner_id = 1;
+  string node_id = 2;
+  string username = 3;
+  uint32 uid = 4;
+  uint32 gid = 5;
+  uint64 revision = 6;
+  bool automatic = 7;
+}
+
+message InteractiveCPUCore { repeated uint32 threads = 1; }
+message InteractiveResourceInventory {
+ uint32 version = 1;
+ google.protobuf.Timestamp observed_at = 2;
+ repeated InteractiveGPU gpus = 3;
+ repeated InteractiveCPUCore cores = 4;
+ repeated string storage_owners = 5;
+ map<string, uint32> gpu_numa_nodes = 6; // only known, schedulable UUIDs
+ repeated InteractiveNUMADomain numa_domains = 7;
+ map<string, PCIAffinity> gpu_affinity = 8;
+}
+
+message InteractiveGPU {
+  string uuid = 1;
+  uint32 minor = 2;
+}
+
+message ResizeInteractive {
+  string id = 1;
+  uint64 previous_revision = 2;
+  StartInteractive target = 3;
+}
+
+message InteractiveResizeReceipt {
+  string id = 1;
+  uint64 revision = 2;
+  bool applied = 3;
+  string reason = 4;
+}
+
+message StartInteractive {
+  string job_id = 1;
+  string allocation_id = 2;
+  ManagedUnixIdentity identity = 3;
+  ResourceRequest resources = 4;
+  uint64 revision = 5;
+  google.protobuf.Timestamp expires_at = 6;
+  repeated uint32 exclusive_cpus = 7;
+  repeated InteractiveGPU gpus = 8;
+  uint32 isolation_version = 9;
+}
+
+message StopInteractive {
+  string job_id = 1;
+  string allocation_id = 2;
+  uint64 revision = 3;
+  // Sent only while the controller has received no usage for this reservation.
+  StartInteractive unstarted_reservation = 4;
+}
+
+message GrantInteractive {
+  string job_id = 1;
+  string allocation_id = 2;
+  uint64 revision = 3;
+  uint32 uid = 4;
+  string token_sha256 = 5;
+  google.protobuf.Timestamp expires_at = 6;
+  bytes ssh_public_key = 7;
+}
+
+message FractionalUsageCounter {
+  uint64 whole = 1;
+  uint32 nanofraction = 2;
+}
+
+message WorkspaceUsage {
+ ManagedUnixIdentity identity = 1;
+ InteractiveUsage usage = 2;
+}
+
+message InteractiveUsage {
+  string job_id = 1;
+  string allocation_id = 2;
+  uint64 revision = 3;
+  string boot_id = 4;
+  string epoch = 5;
+  uint64 sequence = 6;
+  google.protobuf.Timestamp interval_start = 7;
+  google.protobuf.Timestamp interval_end = 8;
+  uint64 cpu_usage_micros = 9;
+  FractionalUsageCounter memory_byte_seconds = 10;
+  FractionalUsageCounter gpu_device_seconds = 11;
+  uint64 wall_time_nanos = 12;
+  bool gap = 13;
+  bool final = 14;
+  bool empty_verified = 15;
+  int32 exit_code = 16;
+  string reason = 17;
+  string phase = 18;
+  uint64 kernel_cpu_usage_micros = 19;
+  InteractiveResizeReceipt resource_change = 20;
+  FractionalUsageCounter workspace_byte_seconds = 21;
+  uint64 workspace_bytes = 22;
+}
+
+message InteractiveUsageCommitted {
+  string allocation_id = 1;
+  uint64 sequence = 2;
 }
 
 message AgentHello {
@@ -140,6 +263,7 @@ message Heartbeat {
   uint32 running_assignments = 3;
   bool management_panel_enabled = 4;
   string management_panel_status = 5;
+  CPUPlacementObservation cpu_placement = 6;
 }
 
 message InventorySnapshot {
@@ -198,6 +322,7 @@ message ResourceObservation {
   bool cpu_temperature_available = 13;
   string cpu_temperature_source = 14;
   string cpu_temperature_confidence = 15;
+  map<string, double> cpu_sensor_temperatures = 16;
 }
 
 message AcceleratorMetric {
@@ -229,6 +354,10 @@ message TopologyObservation {
   repeated Neighbor neighbors = 2;
   repeated LLDPNeighbor lldp_neighbors = 3;
   repeated NetworkPathProbe path_probes = 4;
+  // A collection window can contain no measurements. A legacy empty topology
+  // with this flag unset clears probes after an interface or route change.
+  bool partial_probe_window = 5;
+  repeated string invalidated_probe_target_ids = 6;
 }
 
 message Route {
@@ -294,6 +423,8 @@ message RunAssignment {
   bool start_barrier = 25;
   string network_interface = 26;
   string primary_address = 27;
+  // Controller-derived, attempt-scoped. Never exposed through the job API.
+  bytes mpi_bootstrap_key = 28;
 }
 
 message AllocationHost {
@@ -543,6 +674,8 @@ message NetworkPathProbe {
   int64 latency_micros = 8;
   bool reachable = 9;
   string failure = 10;
+  // Completion time of this pair, independent of delivery of the batch.
+  google.protobuf.Timestamp observed_at = 11;
 }
 
 message UpdateNetworkProbeTargets {
@@ -585,6 +718,8 @@ message SharedMountOperation {
     ACTION_UNMOUNT = 5;
     ACTION_QUOTA_SET = 6;
     ACTION_REPATH = 7;
+    ACTION_OWNER_EXPORT_CLIENTS = 8;
+    ACTION_BUILD_EXPORT_CLIENTS = 9;
   }
   string operation_id = 1;
   Action action = 2;
@@ -596,10 +731,50 @@ message SharedMountOperation {
   uint64 quota_bytes = 8;
   string client_address = 9;
   string client_interface = 10;
+  string owner_generation = 11;
+  repeated string authorized_client_addresses = 12;
+  repeated string retained_client_addresses = 13;
 }
 
 message SharedMountResult {
   string operation_id = 1;
   bool success = 2;
   string message = 3;
+}
+
+message NodePowerCommand {
+  enum Action {
+    ACTION_UNSPECIFIED = 0;
+    ACTION_REBOOT = 1;
+    ACTION_POWEROFF = 2;
+  }
+  string node_id = 1;
+  Action action = 2;
+  google.protobuf.Timestamp expires_at = 3;
+}
+
+message CPUPlacementObservation {
+  CPUPlacementPool interactive = 1;
+  CPUPlacementPool batch = 2;
+  CPUPlacementPool build = 3;
+}
+
+message CPUPlacementPool {
+  uint32 logical_cpus = 1;
+  uint32 physical_cores = 2;
+  uint32 free_physical_cores = 3;
+  bool smt = 4;
+}
+
+message InteractiveNUMADomain {
+ uint32 id = 1;
+ string cpus = 2;
+ optional uint32 socket = 3;
+ map<uint32, uint32> distances = 4;
+ optional uint32 free_quota_cores = 5;
+}
+
+message PCIAffinity {
+ string pci_path = 1;
+ string local_cpus = 2;
 }

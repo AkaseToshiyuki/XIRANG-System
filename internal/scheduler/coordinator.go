@@ -12,6 +12,7 @@ import (
 	"math"
 	"net/url"
 	"path"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -26,12 +27,13 @@ import (
 )
 
 var (
-	ErrNotFound      = errors.New("job not found")
-	ErrConflict      = errors.New("job state conflict")
-	ErrInvalidJob    = errors.New("invalid job")
-	ErrQuotaExceeded = errors.New("job quota exceeded")
-	ErrNoCapacity    = errors.New("no schedulable node has sufficient resources")
-	ErrUnsatisfiable = errors.New("job cannot be satisfied by the enrolled cluster")
+	ErrNotFound       = errors.New("job not found")
+	ErrConflict       = errors.New("job state conflict")
+	ErrInvalidJob     = errors.New("invalid job")
+	ErrQuotaExceeded  = errors.New("job quota exceeded")
+	ErrQueueForbidden = errors.New("not authorized for the preemption queue or requested priority")
+	ErrNoCapacity     = errors.New("no schedulable node has sufficient resources")
+	ErrUnsatisfiable  = errors.New("job cannot be satisfied by the enrolled cluster")
 )
 
 type UnsatisfiableError struct {
@@ -48,7 +50,7 @@ type Repository interface {
 	CreateJob(context.Context, domain.Job) error
 	GetJob(context.Context, string) (domain.Job, error)
 	ListJobs(context.Context, int) ([]domain.Job, error)
-	ListAllJobs(context.Context) ([]domain.Job, error)
+	ListJobsForGroup(context.Context, string) ([]domain.Job, error)
 	ListActiveJobs(context.Context) ([]domain.Job, error)
 	ListJobsFinishedSince(context.Context, time.Time) ([]domain.Job, error)
 	ListJobsForOwner(context.Context, string, int) ([]domain.Job, error)
@@ -57,7 +59,7 @@ type Repository interface {
 	RollbackAssignment(context.Context, string, string, string, time.Time) (domain.Job, error)
 	RejectAssignment(context.Context, string, string, string, time.Time) (domain.Job, error)
 	RequestJobCancellation(context.Context, string, string, time.Duration, time.Time) (domain.Job, bool, error)
-	RequestJobPreemption(context.Context, string, string, []string, string, time.Duration, time.Time) ([]domain.Job, error)
+	RequestJobPreemption(context.Context, string, string, []string, string, time.Time) ([]domain.Job, error)
 	RejectJobCancellation(context.Context, string, string, time.Time) (domain.Job, error)
 	ApplyAssignmentReport(context.Context, domain.AssignmentReport) (domain.Job, bool, error)
 	ApplyAssignmentLog(context.Context, domain.AssignmentLogSnapshot) (domain.Job, bool, error)
@@ -125,15 +127,17 @@ type AlertSink interface {
 }
 
 type SubmitRequest struct {
-	OwnerID        string
-	OwnerName      string
-	GroupID        string
-	PolicyGroupIDs []string
-	ProjectID      string
-	Queue          string
-	Priority       int32
-	Task           domain.TaskSpec
-	MaxAttempts    int32
+	BatchConcurrency int32
+	QueueAuthority   *domain.QueueAuthority
+	OwnerID          string
+	OwnerName        string
+	GroupID          string
+	PolicyGroupIDs   []string
+	ProjectID        string
+	Queue            string
+	Priority         int32
+	Task             domain.TaskSpec
+	MaxAttempts      int32
 	// StorageQuotaBytes is administrator policy captured from the owner's group.
 	// Zero means unlimited; it is never populated from a job script.
 	StorageQuotaBytes           int64
@@ -150,6 +154,13 @@ type CancelRequest struct {
 }
 
 type Coordinator struct {
+	scheduleMu sync.Mutex
+	// Only the current sweep is retained. The next pass reloads live jobs,
+	// policies and node capacities before resuming fair-order traversal.
+	sweepRemaining map[string]bool
+	sweepHeads     map[string]string
+	searchCursors  map[string][]string
+
 	repository      Repository
 	nodes           NodeSource
 	commands        CommandQueue
@@ -185,14 +196,73 @@ func New(repository Repository, nodes NodeSource, commands CommandQueue) *Coordi
 }
 
 func (coordinator *Coordinator) Submit(ctx context.Context, request SubmitRequest) (domain.Job, error) {
-	if err := validateSubmission(request); err != nil {
-		return domain.Job{}, err
-	}
+	var nodes []domain.Node
 	if coordinator.nodes != nil {
-		nodes, err := coordinator.nodes.ListNodes(ctx)
+		var err error
+		nodes, err = coordinator.nodes.ListNodes(ctx)
 		if err != nil {
 			return domain.Job{}, err
 		}
+	}
+	job, err := coordinator.prepareJob(ctx, request, nodes)
+	if err != nil {
+		return domain.Job{}, err
+	}
+	if err = coordinator.repository.CreateJob(ctx, job); err != nil {
+		return domain.Job{}, err
+	}
+	coordinator.notify()
+	return job, nil
+}
+
+func (coordinator *Coordinator) ReplaySubmission(ctx context.Context, owner, key, digest string) ([]domain.Job, error) {
+	if repo, ok := coordinator.repository.(interface {
+		ReplaySubmission(context.Context, string, string, string) ([]domain.Job, error)
+	}); ok {
+		return repo.ReplaySubmission(ctx, owner, key, digest)
+	}
+	return nil, nil
+}
+
+// SubmitBatch takes one fleet snapshot and publishes either all children or
+// none. A lost HTTP response is replayable even after controller failover.
+func (coordinator *Coordinator) SubmitBatch(ctx context.Context, requests []SubmitRequest, requestID, digest string) ([]domain.Job, error) {
+	repo, ok := coordinator.repository.(interface {
+		CreateJobs(context.Context, []domain.Job, string, string) ([]domain.Job, error)
+	})
+	if !ok || len(requests) == 0 || len(requests) > 1000 {
+		return nil, ErrInvalidJob
+	}
+	var nodes []domain.Node
+	var err error
+	if coordinator.nodes != nil {
+		nodes, err = coordinator.nodes.ListNodes(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
+	jobs := make([]domain.Job, len(requests))
+	for i, r := range requests {
+		if err = ctx.Err(); err != nil {
+			return nil, err
+		}
+		jobs[i], err = coordinator.prepareJob(ctx, r, nodes)
+		if err != nil {
+			return nil, fmt.Errorf("item %d: %w", i+1, err)
+		}
+	}
+	jobs, err = repo.CreateJobs(ctx, jobs, requestID, digest)
+	if err == nil {
+		coordinator.notify()
+	}
+	return jobs, err
+}
+
+func (coordinator *Coordinator) prepareJob(ctx context.Context, request SubmitRequest, nodes []domain.Node) (domain.Job, error) {
+	if err := validateSubmission(request); err != nil {
+		return domain.Job{}, err
+	}
+	if len(nodes) > 0 {
 		if reason := permanentlyUnsatisfiableReason(request.Task, nodes); reason != nil {
 			return domain.Job{}, &UnsatisfiableError{Reason: *reason}
 		}
@@ -229,12 +299,12 @@ func (coordinator *Coordinator) Submit(ctx context.Context, request SubmitReques
 		}
 	}
 	job := domain.Job{
-		ID: identifier, OwnerID: strings.TrimSpace(request.OwnerID), OwnerName: strings.TrimSpace(request.OwnerName),
+		ID: identifier, QueueAuthority: request.QueueAuthority, OwnerID: strings.TrimSpace(request.OwnerID), OwnerName: strings.TrimSpace(request.OwnerName),
 		GroupID: strings.TrimSpace(request.GroupID), PolicyGroupIDs: append([]string(nil), request.PolicyGroupIDs...),
 		ProjectID: strings.TrimSpace(request.ProjectID), Queue: queue,
 		Priority: request.Priority, Status: domain.JobStatusQueued, Task: task,
 		MaxAttempts: maxAttempts, StorageQuotaBytes: request.StorageQuotaBytes, CreatedAt: now, UpdatedAt: now,
-		ArrayID: request.ArrayID, ArrayIndex: request.ArrayIndex, ArraySize: request.ArraySize,
+		BatchConcurrency: request.BatchConcurrency, ArrayID: request.ArrayID, ArrayIndex: request.ArrayIndex, ArraySize: request.ArraySize,
 		Dependencies: append([]domain.JobDependency(nil), request.Dependencies...),
 	}
 	if len(job.Dependencies) > 0 {
@@ -244,10 +314,6 @@ func (coordinator *Coordinator) Submit(ctx context.Context, request SubmitReques
 			Details: map[string]string{"dependencyCount": strconv.Itoa(len(job.Dependencies))}, ObservedAt: now,
 		}
 	}
-	if err := coordinator.repository.CreateJob(ctx, job); err != nil {
-		return domain.Job{}, err
-	}
-	coordinator.notify()
 	return job, nil
 }
 
@@ -407,6 +473,19 @@ func permanentlyUnsatisfiableReason(task domain.TaskSpec, nodes []domain.Node) *
 		}
 	}
 	requiredNodes := int(task.Parallel.Effective().Nodes)
+	if p := task.Parallel.Effective(); p.Launcher != "native" {
+		ready := 0
+		for _, n := range compatible {
+			if n.Allocatable.Fits(task.Resources) && containsText(n.Capabilities, "gang-assignment-v1") && containsText(n.Capabilities, "mpi-launch-v1/"+p.Launcher) {
+				ready++
+			}
+		}
+		if ready < requiredNodes {
+			details["launcher"] = p.Launcher
+			details["compatibleNodes"] = strconv.Itoa(ready)
+			return blockReason("mpi_unavailable", "resource", "too few compatible compute nodes have the requested MPI runtime", details)
+		}
+	}
 	if capableNodes >= requiredNodes {
 		return nil
 	}
@@ -457,6 +536,7 @@ func (coordinator *Coordinator) ListActive(ctx context.Context) ([]domain.Job, e
 
 func (coordinator *Coordinator) PutQueuePolicy(ctx context.Context, policy domain.QueuePolicy) (domain.QueuePolicy, error) {
 	policy.Name = strings.TrimSpace(policy.Name)
+	policy.MaxWallTimeSeconds = 0 // Compatibility field; runtime limits belong to user groups.
 	if !validText(policy.Name, 128, false) || policy.Weight < 0 || policy.Weight > 1000 || policy.MaxConcurrent < 0 ||
 		policy.MaxConcurrent > 1_000_000 || policy.MaxConcurrentPerProject < 0 || policy.MaxConcurrentPerProject > 1_000_000 ||
 		policy.ResourceQuota.Validate() != nil || policy.ProjectResourceQuota.Validate() != nil ||
@@ -466,9 +546,15 @@ func (coordinator *Coordinator) PutQueuePolicy(ctx context.Context, policy domai
 		policy.ElasticityBudget.Validate() != nil ||
 		policy.FairShareHalfLifeHours < 0 || policy.FairShareHalfLifeHours > 24*365 ||
 		policy.HistoricalUsageWeight < 0 || policy.HistoricalUsageWeight > 1000 ||
+		len(policy.PreemptionGroupIDs) > 1024 || policy.MaxGroupPriority < -1000 || policy.MaxGroupPriority > 1000 ||
 		len(policy.ReservationNodeIDs) > 1024 || len(policy.ReservationGroupIDs) > 1024 ||
 		(policy.QoS != "" && policy.QoS != "normal" && policy.QoS != "high" && policy.QoS != "urgent") {
 		return domain.QueuePolicy{}, ErrInvalidJob
+	}
+	for _, id := range policy.PreemptionGroupIDs {
+		if !validText(id, 128, false) || strings.TrimSpace(id) != id {
+			return domain.QueuePolicy{}, ErrInvalidJob
+		}
 	}
 	if (policy.ReservationStart == nil) != (policy.ReservationEnd == nil) ||
 		(policy.ReservationStart != nil && !policy.ReservationEnd.After(*policy.ReservationStart)) {
@@ -495,7 +581,7 @@ func (coordinator *Coordinator) Cancel(ctx context.Context, id string, request C
 	}
 	reason := strings.TrimSpace(request.Reason)
 	if reason == "" {
-		reason = "canceled by administrator"
+		reason = "canceled by request"
 	}
 	job, dispatch, err := coordinator.repository.RequestJobCancellation(ctx, id, boundedReason(reason), request.GracePeriod, coordinator.now().UTC())
 	if err != nil || !dispatch {
@@ -536,6 +622,11 @@ func (coordinator *Coordinator) Schedule(ctx context.Context) error {
 	if coordinator.repository == nil || coordinator.nodes == nil || coordinator.commands == nil {
 		return errors.New("scheduler dependencies are unavailable")
 	}
+	coordinator.scheduleMu.Lock()
+	defer coordinator.scheduleMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if _, err := coordinator.repository.ReconcileOrphanedJobs(ctx, coordinator.now().UTC()); err != nil {
 		return err
 	}
@@ -556,13 +647,27 @@ func (coordinator *Coordinator) Schedule(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	recent, err := coordinator.repository.ListJobsFinishedSince(ctx, coordinator.now().UTC().Add(-fairShareHorizon(policies)))
-	if err != nil {
-		return err
+	terminalGPUNodes := map[string]map[string]bool{}
+	for _, active := range jobs {
+		for _, resource := range []string{domain.NVIDIAResource, domain.AMDResource} {
+			if active.HoldsInteractiveGPUResource(resource) {
+				if terminalGPUNodes[active.NodeID] == nil {
+					terminalGPUNodes[active.NodeID] = map[string]bool{}
+				}
+				terminalGPUNodes[active.NodeID][resource] = true
+			}
+		}
 	}
-	jobs = append(jobs, recent...)
+	if slices.ContainsFunc(jobs, func(j domain.Job) bool { return j.Status == domain.JobStatusQueued && !j.IsInteractive() }) &&
+		slices.ContainsFunc(policies, func(p domain.QueuePolicy) bool { return p.HistoricalUsageWeight > 0 }) {
+		recent, err := coordinator.repository.ListJobsFinishedSince(ctx, coordinator.now().UTC().Add(-fairShareHorizon(policies)))
+		if err != nil {
+			return err
+		}
+		jobs = append(jobs, recent...)
+	}
 	for _, job := range jobs {
-		if job.Status == domain.JobStatusCanceling && job.AssignmentID != "" && job.NodeID != "" {
+		if !job.IsInteractive() && job.Status == domain.JobStatusCanceling && job.AssignmentID != "" && job.NodeID != "" {
 			if err := coordinator.enqueueJobCancellations(job); err != nil {
 				return err
 			}
@@ -583,7 +688,7 @@ func (coordinator *Coordinator) Schedule(ctx context.Context) error {
 		return err
 	}
 	for _, job := range jobs {
-		if job.Status == domain.JobStatusQueued {
+		if !job.IsInteractive() && job.Status == domain.JobStatusQueued {
 			ready, impossible, reason := dependencyState(job, jobsByID)
 			if impossible {
 				if _, failErr := coordinator.repository.FailQueuedJob(ctx, job.ID, reason, coordinator.now().UTC()); failErr != nil && !errors.Is(failErr, ErrConflict) {
@@ -600,20 +705,81 @@ func (coordinator *Coordinator) Schedule(ctx context.Context) error {
 			pending = append(pending, job)
 		}
 	}
-	blockedQueues := make(map[string]bool)
+	if coordinator.searchCursors == nil {
+		coordinator.searchCursors = make(map[string][]string)
+	}
+	for id := range coordinator.searchCursors {
+		if job, ok := jobsByID[id]; !ok || job.Status != domain.JobStatusQueued {
+			delete(coordinator.searchCursors, id)
+		}
+	}
+	if coordinator.sweepRemaining != nil {
+		eligible := pending[:0]
+		for _, job := range pending {
+			if coordinator.sweepRemaining[job.ID] {
+				eligible = append(eligible, job)
+			}
+		}
+		pending = eligible
+	} else {
+		coordinator.sweepHeads = make(map[string]string)
+	}
+	// Within a single owner, queue and project the fair-share terms are
+	// identical for every pending job; assignments cannot reorder the suffix.
+	mixedShares := false
+	for _, other := range pending {
+		if other.OwnerID != pending[0].OwnerID || other.Queue != pending[0].Queue || other.ProjectID != pending[0].ProjectID {
+			mixedShares = true
+			break
+		}
+	}
 	var liveTopology *domain.TopologySnapshot
-	if coordinator.topology != nil {
+	if len(pending) > 0 && coordinator.topology != nil {
 		if snapshot, topologyErr := coordinator.topology.LatestSnapshot(ctx); topologyErr == nil {
 			liveTopology = &snapshot
 		}
 	}
+	fabric := placementFabric{snapshot: liveTopology}
+	var mpiFabric *placementFabric
+	var fleet []domain.Node
+	var positions map[string]int
+	dirtyOrder := true
+	// Bound the placement phase at job boundaries. Individual gang searches
+	// also yield within their traversal. Repository transactions remain atomic.
+	deadline := time.Now().Add(250 * time.Millisecond)
+	processed := 0
 	for len(pending) > 0 {
-		sort.SliceStable(pending, func(i, j int) bool { return fairJobLess(pending[i], pending[j], stats, policyByQueue) })
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if processed > 0 && !time.Now().Before(deadline) {
+			if coordinator.sweepRemaining == nil {
+				coordinator.sweepRemaining = make(map[string]bool, len(pending))
+				for _, left := range pending {
+					coordinator.sweepRemaining[left.ID] = true
+				}
+			}
+			coordinator.notify()
+			return nil
+		}
+		if dirtyOrder {
+			sort.SliceStable(pending, func(i, j int) bool { return fairJobLess(pending[i], pending[j], stats, policyByQueue) })
+			dirtyOrder = false
+		}
 		job := pending[0]
 		pending = pending[1:]
+		processed++
+		delete(coordinator.sweepRemaining, job.ID)
 		policy := effectiveQueuePolicy(job.Queue, policyByQueue)
-		if blockedQueues[job.Queue] {
+		head, blocked := jobsByID[coordinator.sweepHeads[job.Queue]]
+		if !policy.Backfill && blocked && head.Status == domain.JobStatusQueued && head.Queue == job.Queue {
 			if err := coordinator.recordJobBlock(ctx, job, blockReason("queue_head_blocked", "queue", "an earlier job is blocking this non-backfill queue", map[string]string{"queue": job.Queue})); err != nil {
+				return err
+			}
+			continue
+		}
+		if job.BatchConcurrency > 0 && stats.arrayCount[job.ArrayID] >= job.BatchConcurrency {
+			if err := coordinator.recordJobBlock(ctx, job, blockReason("batch_concurrency", "queue", "waiting for a free batch slot", nil)); err != nil {
 				return err
 			}
 			continue
@@ -630,14 +796,42 @@ func (coordinator *Coordinator) Schedule(ctx context.Context) error {
 			}
 			continue
 		}
-		nodes, err := coordinator.nodes.ListNodes(ctx)
-		if err != nil {
-			return err
+		if fleet == nil {
+			var errFleet error
+			fleet, errFleet = coordinator.nodes.ListNodes(ctx)
+			if errFleet != nil {
+				return errFleet
+			}
+			fleet = slices.Clone(fleet)
+			positions = make(map[string]int, len(fleet))
+			for i, n := range fleet {
+				positions[n.ID] = i
+			}
 		}
-		nodes = reservationEligibleNodes(job, nodes, policyByQueue, coordinator.now().UTC())
+		nodes := reservationEligibleNodes(job, fleet, policyByQueue, coordinator.now().UTC())
+		if job.Task.Resources.Devices[domain.NVIDIAResource] > 0 || job.Task.Resources.Devices[domain.AMDResource] > 0 {
+			accountForTerminalGPULeases(nodes, terminalGPUNodes)
+		}
 		parallel := job.Task.Parallel.Effective()
-		if parallel.Nodes > 1 {
-			selection := selectNodeSetWithTopologyDetailed(job, nodes, int(parallel.Nodes), liveTopology, 100_000)
+		if parallel.RequiresAllocation() {
+			until := time.Now().Add(60 * time.Millisecond)
+			if deadline.Before(until) {
+				until = deadline
+			}
+			budget := placementBudget{ctx: ctx, states: 100_000, until: until, resume: coordinator.searchCursors[job.ID]}
+			var selection nodeSetSearchResult
+			if parallel.Launcher != "native" && parallel.Nodes > 1 {
+				selection = fabric.selectMPI(&mpiFabric, job, nodes, budget)
+			} else {
+				selection = fabric.selectGang(job, nodes, int(parallel.Nodes), budget)
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			delete(coordinator.searchCursors, job.ID)
+			if len(selection.nodes) == 0 && len(selection.resume) > 0 {
+				coordinator.searchCursors[job.ID] = selection.resume
+			}
 			if len(selection.nodes) == 0 {
 				reason := nodeBlockReason(job, nodes, liveTopology)
 				if selection.budgetExhausted {
@@ -649,11 +843,11 @@ func (coordinator *Coordinator) Schedule(ctx context.Context) error {
 					return err
 				}
 				if !policy.Backfill {
-					blockedQueues[job.Queue] = true
+					coordinator.sweepHeads[job.Queue] = job.ID
 				}
 				continue
 			}
-			allocation, allocationErr := coordinator.newAllocation(job, selection.nodes, liveTopology)
+			allocation, allocationErr := coordinator.allocateIndexed(job, selection.nodes, selection.pairs)
 			if allocationErr != nil {
 				return allocationErr
 			}
@@ -666,6 +860,7 @@ func (coordinator *Coordinator) Schedule(ctx context.Context) error {
 			}
 			assigned, assignErr := repository.AssignJobAllocation(ctx, job.ID, allocation, coordinator.now().UTC())
 			if errors.Is(assignErr, ErrConflict) || errors.Is(assignErr, ErrNoCapacity) {
+				fleet = nil
 				continue
 			}
 			if assignErr != nil {
@@ -681,6 +876,11 @@ func (coordinator *Coordinator) Schedule(ctx context.Context) error {
 				}
 				return enqueueErr
 			}
+			for _, member := range assigned.Allocation.Members {
+				i := positions[member.NodeID]
+				fleet[i].Allocated = fleet[i].Allocated.Add(job.Task.Resources)
+			}
+			dirtyOrder = mixedShares
 			stats.add(assigned)
 			continue
 		}
@@ -694,20 +894,22 @@ func (coordinator *Coordinator) Schedule(ctx context.Context) error {
 			}
 		}
 		if !ok {
-			node, ok = selectNodeWithTopology(job, nodes, liveTopology)
+			node, ok = selectNodeWithCapacities(job, nodes, fabric.capacity())
 		}
 		if !ok {
 			if policy.AllowPreemption {
 				node, victims, found := selectPreemptionPlan(job, jobs, nodes, liveTopology, policyByQueue)
 				if found {
-					grace := time.Duration(policy.PreemptionGraceSeconds) * time.Second
-					if grace == 0 {
-						grace = 10 * time.Second
-					}
 					reason := fmt.Sprintf("preempted by higher-priority job %s (priority %d)", job.ID, job.Priority)
 					requested, requestErr := coordinator.repository.RequestJobPreemption(
-						ctx, job.ID, node.ID, victimIDs(victims), reason, grace, coordinator.now().UTC(),
+						ctx, job.ID, node.ID, victimIDs(victims), reason, coordinator.now().UTC(),
 					)
+					if errors.Is(requestErr, ErrQueueForbidden) {
+						if err := coordinator.recordJobBlock(ctx, job, blockReason("preemption_forbidden", "queue", ErrQueueForbidden.Error(), nil)); err != nil {
+							return err
+						}
+						continue
+					}
 					if errors.Is(requestErr, ErrConflict) {
 						continue
 					}
@@ -723,7 +925,7 @@ func (coordinator *Coordinator) Schedule(ctx context.Context) error {
 				}
 			}
 			if !policy.Backfill {
-				blockedQueues[job.Queue] = true
+				coordinator.sweepHeads[job.Queue] = job.ID
 			}
 			if err := coordinator.recordJobBlock(ctx, job, nodeBlockReason(job, nodes, liveTopology)); err != nil {
 				return err
@@ -736,6 +938,7 @@ func (coordinator *Coordinator) Schedule(ctx context.Context) error {
 		}
 		assigned, err := coordinator.repository.AssignJob(ctx, job.ID, node.ID, assignmentID, coordinator.now().UTC())
 		if errors.Is(err, ErrConflict) || errors.Is(err, ErrNoCapacity) {
+			fleet = nil
 			continue
 		}
 		if err != nil {
@@ -748,8 +951,13 @@ func (coordinator *Coordinator) Schedule(ctx context.Context) error {
 			}
 			return err
 		}
+		i := positions[node.ID]
+		fleet[i].Allocated = fleet[i].Allocated.Add(job.Task.Resources)
+		dirtyOrder = mixedShares
 		stats.add(assigned)
 	}
+	coordinator.sweepRemaining = nil
+	coordinator.sweepHeads = nil
 	return nil
 }
 
@@ -906,6 +1114,7 @@ func (coordinator *Coordinator) Elasticity(ctx context.Context) (domain.Elastici
 }
 
 type schedulingStats struct {
+	arrayCount   map[string]int32
 	queueCount   map[string]int32
 	projectCount map[string]int32
 	queueUsage   map[string]domain.ResourceVector
@@ -914,7 +1123,7 @@ type schedulingStats struct {
 }
 
 func buildSchedulingStats(jobs []domain.Job, policies map[string]domain.QueuePolicy, now time.Time) *schedulingStats {
-	stats := &schedulingStats{
+	stats := &schedulingStats{arrayCount: make(map[string]int32),
 		queueCount: make(map[string]int32), projectCount: make(map[string]int32),
 		queueUsage: make(map[string]domain.ResourceVector), projectUsage: make(map[string]domain.ResourceVector),
 		ownerDebt: make(map[string]float64),
@@ -937,7 +1146,9 @@ func buildSchedulingStats(jobs []domain.Job, policies map[string]domain.QueuePol
 		}
 		switch job.Status {
 		case domain.JobStatusAssigned, domain.JobStatusRunning, domain.JobStatusSuspended, domain.JobStatusCanceling, domain.JobStatusOrphaned:
-			stats.add(job)
+			if !job.IsUnassignedSuspension() {
+				stats.add(job)
+			}
 		}
 	}
 	return stats
@@ -946,6 +1157,9 @@ func buildSchedulingStats(jobs []domain.Job, policies map[string]domain.QueuePol
 func (stats *schedulingStats) add(job domain.Job) {
 	projectKey := job.Queue + "\x00" + job.ProjectID
 	stats.queueCount[job.Queue]++
+	if job.ArrayID != "" && job.BatchConcurrency > 0 {
+		stats.arrayCount[job.ArrayID]++
+	}
 	stats.projectCount[projectKey]++
 	resources := jobReservedResources(job)
 	stats.queueUsage[job.Queue] = stats.queueUsage[job.Queue].Add(resources)
@@ -1005,8 +1219,8 @@ func policyAllowsJob(policy domain.QueuePolicy, job domain.Job, stats *schedulin
 		return false
 	}
 	resources := jobReservedResources(job)
-	return quotaFits(policy.ResourceQuota, stats.queueUsage[job.Queue].Add(resources)) &&
-		quotaFits(policy.ProjectResourceQuota, stats.projectUsage[projectKey].Add(resources))
+	return stats.queueUsage[job.Queue].Add(resources).WithinQuota(policy.ResourceQuota) &&
+		stats.projectUsage[projectKey].Add(resources).WithinQuota(policy.ProjectResourceQuota)
 }
 
 func (coordinator *Coordinator) recordJobBlock(ctx context.Context, job domain.Job, reason *domain.JobBlockReason) error {
@@ -1039,7 +1253,7 @@ func policyBlockReason(policy domain.QueuePolicy, job domain.Job, stats *schedul
 		return blockReason("project_concurrency_limit", "quota", "project concurrency limit is in use", details)
 	}
 	resources := jobReservedResources(job)
-	if !quotaFits(policy.ResourceQuota, stats.queueUsage[job.Queue].Add(resources)) {
+	if !stats.queueUsage[job.Queue].Add(resources).WithinQuota(policy.ResourceQuota) {
 		return blockReason("queue_resource_quota", "quota", "queue resource quota has insufficient headroom", resourceDetails(resources, details))
 	}
 	return blockReason("project_resource_quota", "quota", "project resource quota has insufficient headroom", resourceDetails(resources, details))
@@ -1079,7 +1293,7 @@ func nodeBlockReason(job domain.Job, nodes []domain.Node, topology *domain.Topol
 		return blockReason("architecture_unavailable", "architecture", "no schedulable node matches the required architecture", details)
 	}
 	parallel := job.Task.Parallel.Effective()
-	if parallel.Nodes > 1 && parallel.Launcher != "native" {
+	if parallel.Launcher != "native" {
 		capability := "mpi-launch-v1/" + parallel.Launcher
 		count := 0
 		for _, node := range architectureNodes {
@@ -1097,7 +1311,8 @@ func nodeBlockReason(job domain.Job, nodes []domain.Node, topology *domain.Topol
 		capability := "device-resource-executor-v1/" + resource
 		count := 0
 		for _, node := range architectureNodes {
-			if containsText(node.Capabilities, capability) && node.Allocatable.Devices[resource]-node.Allocated.Devices[resource] >= quantity {
+			available, err := availableForJob(node, job)
+			if err == nil && containsText(node.Capabilities, capability) && available.Devices[resource] >= quantity {
 				count++
 			}
 		}
@@ -1114,7 +1329,7 @@ func nodeBlockReason(job domain.Job, nodes []domain.Node, topology *domain.Topol
 			continue
 		}
 		staticMatches++
-		available, err := node.Allocatable.Subtract(node.Allocated)
+		available, err := availableForJob(node, job)
 		if err == nil && available.Fits(job.Task.Resources) {
 			resourceMatches++
 		}
@@ -1211,6 +1426,12 @@ func reservationActive(policy domain.QueuePolicy, now time.Time) bool {
 		!now.Before(*policy.ReservationStart) && now.Before(*policy.ReservationEnd)
 }
 
+// NodeReservationAllowsJob repeats the scheduler's reservation decision inside
+// the persistence transaction, including reservations owned by another queue.
+func NodeReservationAllowsJob(job domain.Job, nodeID string, policies map[string]domain.QueuePolicy, now time.Time) bool {
+	return len(reservationEligibleNodes(job, []domain.Node{{ID: nodeID}}, policies, now)) == 1
+}
+
 func reservationContainsNode(policy domain.QueuePolicy, nodeID string) bool {
 	return len(policy.ReservationNodeIDs) > 0 && containsString(policy.ReservationNodeIDs, nodeID)
 }
@@ -1224,20 +1445,6 @@ func containsString(values []string, expected string) bool {
 	return false
 }
 
-func quotaFits(quota, requested domain.ResourceVector) bool {
-	if quota.MilliCPU > 0 && requested.MilliCPU > quota.MilliCPU ||
-		quota.MemoryBytes > 0 && requested.MemoryBytes > quota.MemoryBytes ||
-		quota.EphemeralStorageBytes > 0 && requested.EphemeralStorageBytes > quota.EphemeralStorageBytes {
-		return false
-	}
-	for name, quantity := range quota.Devices {
-		if quantity > 0 && requested.Devices[name] > quantity {
-			return false
-		}
-	}
-	return true
-}
-
 // RestoreAssignments reconstructs accepted-but-not-yet-reported Run commands.
 // Replaying the same assignment/attempt is safe because the Agent hashes its spec.
 func (coordinator *Coordinator) RestoreAssignments(ctx context.Context) error {
@@ -1248,6 +1455,9 @@ func (coordinator *Coordinator) RestoreAssignments(ctx context.Context) error {
 		return err
 	}
 	for _, job := range jobs {
+		if job.IsInteractive() {
+			continue
+		}
 		if job.AssignmentID == "" || job.NodeID == "" {
 			continue
 		}
@@ -1501,8 +1711,8 @@ func (coordinator *Coordinator) reconcileGroupStorage(ctx context.Context, group
 		return nil
 	}
 	// Finished jobs still count towards the group's workspace total below, so
-	// this needs the full history rather than the live working set.
-	jobs, err := coordinator.repository.ListAllJobs(ctx)
+	// include this group’s completed jobs as well as its live assignments.
+	jobs, err := coordinator.repository.ListJobsForGroup(ctx, groupID)
 	if err != nil {
 		return err
 	}
@@ -1636,6 +1846,7 @@ func allocationCommand(job domain.Job, member domain.AllocationMember) *xirangv1
 	run := message.GetRunAssignment()
 	run.AssignmentId = member.AssignmentID
 	run.AllocationId = job.Allocation.ID
+	run.MpiBootstrapKey = job.Allocation.LaunchKey
 	run.NodeRank = uint32(member.NodeRank)
 	run.RankStart = uint32(member.RankStart)
 	run.RankCount = uint32(member.RankCount)
@@ -1692,6 +1903,11 @@ func cancellationCommand(job domain.Job) *xirangv1.ControlMessage {
 }
 
 func (coordinator *Coordinator) enqueueJobCancellations(job domain.Job) error {
+	// Durable interactive work is reconciled by its own controller. A batch
+	// cancellation acknowledgement cannot establish that its cgroup is empty.
+	if job.IsInteractive() {
+		return nil
+	}
 	if job.Allocation == nil {
 		return coordinator.commands.Enqueue(job.NodeID, cancellationCommand(job))
 	}
@@ -1738,39 +1954,47 @@ func selectNode(job domain.Job, nodes []domain.Node) (domain.Node, bool) {
 }
 
 func selectNodeWithTopology(job domain.Job, nodes []domain.Node, snapshot *domain.TopologySnapshot) (domain.Node, bool) {
-	candidates := make([]domain.Node, 0, len(nodes))
-	for _, node := range nodes {
-		if NodeFitsJob(node, job) && topologyFitsJob(node, job, snapshot) {
-			candidates = append(candidates, node)
+	return selectNodeWithCapacities(job, nodes, topologyCapacities(snapshot))
+}
+
+func selectNodeWithCapacities(job domain.Job, nodes []domain.Node, capacities map[string]int64) (domain.Node, bool) {
+	var best *domain.Node
+	better := func(candidate, other *domain.Node) bool {
+		if preferred := job.Task.Placement.PreferredNodeID; preferred != "" && (candidate.ID == preferred || other.ID == preferred) {
+			return candidate.ID == preferred
 		}
-	}
-	if len(candidates) == 0 {
-		return domain.Node{}, false
-	}
-	sort.Slice(candidates, func(i, j int) bool {
-		leftPreferred := job.Task.Placement.PreferredZone != "" && candidates[i].Labels["topology.xirang.io/zone"] == job.Task.Placement.PreferredZone
-		rightPreferred := job.Task.Placement.PreferredZone != "" && candidates[j].Labels["topology.xirang.io/zone"] == job.Task.Placement.PreferredZone
+		leftPreferred := job.Task.Placement.PreferredZone != "" && candidate.Labels["topology.xirang.io/zone"] == job.Task.Placement.PreferredZone
+		rightPreferred := job.Task.Placement.PreferredZone != "" && other.Labels["topology.xirang.io/zone"] == job.Task.Placement.PreferredZone
 		if leftPreferred != rightPreferred {
 			return leftPreferred
 		}
-		if candidates[i].ComputePriority != candidates[j].ComputePriority {
-			return candidates[i].ComputePriority > candidates[j].ComputePriority
+		if candidate.ComputePriority != other.ComputePriority {
+			return candidate.ComputePriority > other.ComputePriority
 		}
-		left, right := nodePressure(candidates[i]), nodePressure(candidates[j])
+		left, right := nodePressure(*candidate), nodePressure(*other)
 		if left != right {
 			return left < right
 		}
-		leftWeight, rightWeight := taskComputeWeight(candidates[i], job.Task), taskComputeWeight(candidates[j], job.Task)
+		leftWeight, rightWeight := taskComputeWeight(*candidate, job.Task), taskComputeWeight(*other, job.Task)
 		if leftWeight != rightWeight {
 			return leftWeight > rightWeight
 		}
-		leftNetwork, rightNetwork := nodeNetworkCapacity(candidates[i].ID, snapshot), nodeNetworkCapacity(candidates[j].ID, snapshot)
+		leftNetwork, rightNetwork := capacities[candidate.ID], capacities[other.ID]
 		if leftNetwork != rightNetwork {
 			return leftNetwork > rightNetwork
 		}
-		return candidates[i].ID < candidates[j].ID
-	})
-	return candidates[0], true
+		return candidate.ID < other.ID
+	}
+	for i := range nodes {
+		node := &nodes[i]
+		if NodeFitsJob(*node, job) && capacities[node.ID] >= job.Task.Placement.MinimumNetworkBits && (best == nil || better(node, best)) {
+			best = node
+		}
+	}
+	if best == nil {
+		return domain.Node{}, false
+	}
+	return *best, true
 }
 
 type nodeSetScore struct {
@@ -1788,109 +2012,32 @@ func selectNodeSetWithTopology(job domain.Job, nodes []domain.Node, count int, s
 }
 
 type nodeSetSearchResult struct {
+	pairs           topologyPairIndex
+	resume          []string
 	nodes           []domain.Node
 	visited         int
 	budgetExhausted bool
 }
 
-func selectNodeSetWithTopologyDetailed(job domain.Job, nodes []domain.Node, count int, snapshot *domain.TopologySnapshot, limit int) nodeSetSearchResult {
-	if count < 2 {
-		return nodeSetSearchResult{}
-	}
-	candidates := make([]domain.Node, 0, len(nodes))
-	for _, node := range nodes {
-		if NodeFitsJob(node, job) && topologyFitsJob(node, job, snapshot) {
-			candidates = append(candidates, node)
+func extendUnconstrainedScore(score nodeSetScore, selected []domain.Node, task domain.TaskSpec, pairs topologyPairIndex) nodeSetScore {
+	n := &selected[len(selected)-1]
+	score.priority += int64(n.ComputePriority)
+	score.pressure += nodePressure(*n)
+	score.weight += taskComputeWeight(*n, task)
+	for i := 0; i < len(selected)-1; i++ {
+		pair, ok := pairs[topologyPairKey(selected[i].ID, n.ID)]
+		if !ok {
+			pair.latency = math.MaxInt64
+		}
+		if len(selected) == 2 || pair.capacity < score.bottleneck {
+			score.bottleneck = pair.capacity
+		}
+		score.worstLatency = max(score.worstLatency, pair.latency)
+		if pair.health == "healthy" {
+			score.healthyPaths++
 		}
 	}
-	if len(candidates) < count {
-		return nodeSetSearchResult{}
-	}
-	sort.Slice(candidates, func(i, j int) bool { return candidates[i].ID < candidates[j].ID })
-	index := buildTopologyPairIndex(snapshot)
-	var best []domain.Node
-	var bestScore nodeSetScore
-	for seed := range candidates {
-		selected := make([]domain.Node, 1, count)
-		selected[0] = candidates[seed]
-		used := map[string]bool{candidates[seed].ID: true}
-		for len(selected) < count {
-			var chosen domain.Node
-			var chosenScore nodeSetScore
-			found := false
-			for _, candidate := range candidates {
-				if used[candidate.ID] {
-					continue
-				}
-				selected = append(selected, candidate)
-				score, feasible := scoreNodeSetIndexed(job, selected, index)
-				selected = selected[:len(selected)-1]
-				if feasible && (!found || betterNodeSetScore(score, chosenScore)) {
-					chosen, chosenScore, found = candidate, score, true
-				}
-			}
-			if !found {
-				break
-			}
-			selected, used[chosen.ID] = append(selected, chosen), true
-		}
-		if len(selected) != count {
-			continue
-		}
-		score, feasible := scoreNodeSetIndexed(job, selected, index)
-		if feasible && (best == nil || betterNodeSetScore(score, bestScore)) {
-			best, bestScore = append([]domain.Node(nil), selected...), score
-		}
-	}
-	// Greedy expansion supplies an incumbent quickly. Deterministic bounded
-	// backtracking then ranks every visited complete set, so the result is exact
-	// when the budget is not exhausted and explicitly approximate otherwise.
-	search := findBestNodeSet(job, candidates, count, index, limit, best, bestScore)
-	if len(search.nodes) == 0 {
-		return search
-	}
-	sort.Slice(search.nodes, func(i, j int) bool { return search.nodes[i].ID < search.nodes[j].ID })
-	return search
-}
-
-func findBestNodeSet(job domain.Job, candidates []domain.Node, count int, pairs topologyPairIndex, limit int, incumbent []domain.Node, incumbentScore nodeSetScore) nodeSetSearchResult {
-	if count < 1 || len(candidates) < count || limit < 1 {
-		return nodeSetSearchResult{}
-	}
-	result := nodeSetSearchResult{nodes: append([]domain.Node(nil), incumbent...)}
-	bestScore := incumbentScore
-	selected := make([]domain.Node, 0, count)
-	var search func(int)
-	search = func(start int) {
-		if len(selected) == count {
-			score, feasible := scoreNodeSetIndexed(job, selected, pairs)
-			if feasible && (len(result.nodes) == 0 || betterNodeSetScore(score, bestScore)) {
-				result.nodes, bestScore = append([]domain.Node(nil), selected...), score
-			}
-			return
-		}
-		if len(selected)+len(candidates)-start < count {
-			return
-		}
-		for index := start; index < len(candidates); index++ {
-			if result.visited >= limit {
-				result.budgetExhausted = true
-				return
-			}
-			result.visited++
-			selected = append(selected, candidates[index])
-			_, feasible := scoreNodeSetIndexed(job, selected, pairs)
-			if feasible {
-				search(index + 1)
-			}
-			selected = selected[:len(selected)-1]
-			if result.budgetExhausted {
-				return
-			}
-		}
-	}
-	search(0)
-	return result
+	return score
 }
 
 func scoreNodeSetIndexed(job domain.Job, nodes []domain.Node, index topologyPairIndex) (nodeSetScore, bool) {
@@ -1955,22 +2102,22 @@ type topologyPairValue struct {
 }
 
 func (pair topologyPairValue) pathFor(nodeID string) string {
-	if nodeID == pair.sourceID {
+	if nodeID == pair.sourceID && pair.sourceInterface != "" && pair.sourceAddress != "" {
 		return pair.sourceInterface + "\x00" + pair.sourceAddress
 	}
-	if nodeID == pair.targetID {
+	if nodeID == pair.targetID && pair.targetInterface != "" && pair.targetAddress != "" {
 		return pair.targetInterface + "\x00" + pair.targetAddress
 	}
 	return ""
 }
 
-type topologyPairIndex map[string]topologyPairValue
+type topologyPairIndex map[[2]string]topologyPairValue
 
-func topologyPairKey(left, right string) string {
+func topologyPairKey(left, right string) [2]string {
 	if left > right {
 		left, right = right, left
 	}
-	return left + "\x00" + right
+	return [2]string{left, right}
 }
 
 func buildTopologyPairIndex(snapshot *domain.TopologySnapshot) topologyPairIndex {
@@ -1978,11 +2125,14 @@ func buildTopologyPairIndex(snapshot *domain.TopologySnapshot) topologyPairIndex
 	if snapshot == nil {
 		return index
 	}
-	edges := make(map[string]domain.TopologyEdge, len(snapshot.Edges))
-	for _, edge := range snapshot.Edges {
-		edges[edge.ID] = edge
+	var edges map[string]domain.TopologyEdge
+	if len(snapshot.PathSelections) > 0 {
+		edges = make(map[string]domain.TopologyEdge, len(snapshot.Edges))
+		for _, edge := range snapshot.Edges {
+			edges[edge.ID] = edge
+		}
 	}
-	selected := make(map[string]bool, len(snapshot.PathSelections))
+	selected := make(map[[2]string]bool, len(snapshot.PathSelections))
 	for _, selection := range snapshot.PathSelections {
 		key := topologyPairKey(selection.SourceID, selection.TargetID)
 		selected[key] = true
@@ -2064,6 +2214,14 @@ func betterNodeSetScore(left, right nodeSetScore) bool {
 }
 
 func (coordinator *Coordinator) newAllocation(job domain.Job, nodes []domain.Node, snapshot *domain.TopologySnapshot) (domain.Allocation, error) {
+	var pairs topologyPairIndex
+	if len(nodes) > 1 && snapshot != nil {
+		pairs = buildTopologyPairIndex(snapshot)
+	}
+	return coordinator.allocateIndexed(job, nodes, pairs)
+}
+
+func (coordinator *Coordinator) allocateIndexed(job domain.Job, nodes []domain.Node, pairs topologyPairIndex) (domain.Allocation, error) {
 	parallel := job.Task.Parallel.Effective()
 	if len(nodes) != int(parallel.Nodes) {
 		return domain.Allocation{}, ErrNoCapacity
@@ -2077,12 +2235,19 @@ func (coordinator *Coordinator) newAllocation(job domain.Job, nodes []domain.Nod
 		Members: make([]domain.AllocationMember, 0, len(nodes)), Hosts: make([]domain.AllocationHost, 0, len(nodes)),
 		TaskGroups: []domain.TaskGroup{{ID: "main", Launcher: parallel.Launcher, Ranks: make([]domain.RankAssignment, 0, parallel.WorldSize())}},
 	}
+	var peers []string
+	if len(nodes) > 1 && len(pairs) > 0 {
+		for _, node := range nodes {
+			peers = append(peers, node.ID)
+		}
+		sort.Strings(peers)
+	}
 	for index, node := range nodes {
 		assignmentID, err := randomID(coordinator.random, "assignment_")
 		if err != nil {
 			return domain.Allocation{}, err
 		}
-		interfaceName, address := preferredNodePath(node.ID, nodes, snapshot)
+		interfaceName, address := preferredNodePath(node.ID, peers, pairs, job.Task.Placement.MinimumNetworkBits > 0)
 		if address == "" {
 			address = strings.TrimSpace(node.ManagementAddress)
 		}
@@ -2106,32 +2271,28 @@ func (coordinator *Coordinator) newAllocation(job domain.Job, nodes []domain.Nod
 	return allocation, nil
 }
 
-func preferredNodePath(nodeID string, nodes []domain.Node, snapshot *domain.TopologySnapshot) (string, string) {
-	selected := make(map[string]bool, len(nodes))
-	for _, node := range nodes {
-		selected[node.ID] = true
-	}
-	if snapshot != nil {
-		index := buildTopologyPairIndex(snapshot)
-		peers := make([]string, 0, len(selected))
-		for peerID := range selected {
-			if peerID != nodeID {
-				peers = append(peers, peerID)
-			}
+func preferredNodePath(nodeID string, peers []string, index topologyPairIndex, constrained bool) (string, string) {
+	var fallbackInterface, fallbackAddress string
+	for _, peerID := range peers {
+		if peerID == nodeID {
+			continue
 		}
-		sort.Strings(peers)
-		for _, peerID := range peers {
-			pair, ok := index[topologyPairKey(nodeID, peerID)]
-			if !ok {
-				continue
-			}
-			parts := strings.SplitN(pair.pathFor(nodeID), "\x00", 2)
-			if len(parts) == 2 && parts[0] != "" && parts[1] != "" {
-				return parts[0], parts[1]
-			}
+		pair, ok := index[topologyPairKey(nodeID, peerID)]
+		if !ok {
+			continue
+		}
+		iface, address, valid := strings.Cut(pair.pathFor(nodeID), "\x00")
+		if !valid {
+			continue
+		}
+		if !constrained || pair.enforcePath {
+			return iface, address
+		}
+		if fallbackAddress == "" {
+			fallbackInterface, fallbackAddress = iface, address
 		}
 	}
-	return "", ""
+	return fallbackInterface, fallbackAddress
 }
 
 // NodeFitsJob is exported for transactional repositories to repeat the decision
@@ -2140,7 +2301,7 @@ func NodeFitsJob(node domain.Node, job domain.Job) bool {
 	if !nodeMatchesJob(node, job) {
 		return false
 	}
-	available, err := node.Allocatable.Subtract(node.Allocated)
+	available, err := availableForJob(node, job)
 	return err == nil && available.Fits(job.Task.Resources)
 }
 
@@ -2151,14 +2312,17 @@ func nodeMatchesJob(node domain.Node, job domain.Job) bool {
 	if !containsText(node.Capabilities, "cgroup-v2-executor-v1") {
 		return false
 	}
+	if pool := job.Task.Placement.BatchCandidates; len(pool) > 0 && !slices.Contains(pool, node.ID) {
+		return false
+	}
 	if job.Task.Placement.RequiredNodeID != "" && node.ID != job.Task.Placement.RequiredNodeID {
 		return false
 	}
 	parallel := job.Task.Parallel.Effective()
-	if parallel.Nodes > 1 && !containsText(node.Capabilities, "gang-assignment-v1") {
+	if parallel.RequiresAllocation() && !containsText(node.Capabilities, "gang-assignment-v1") {
 		return false
 	}
-	if parallel.Nodes > 1 && parallel.Launcher != "native" && !containsText(node.Capabilities, "mpi-launch-v1/"+parallel.Launcher) {
+	if parallel.Launcher != "native" && !containsText(node.Capabilities, "mpi-launch-v1/"+parallel.Launcher) {
 		return false
 	}
 	artifact, artifactAvailable := artifactForNode(job.Task, node.ID)
@@ -2195,11 +2359,14 @@ func nodeMatchesJob(node domain.Node, job domain.Job) bool {
 			return false
 		}
 	}
-	if len(job.Task.Resources.Devices) > 0 && !containsText(node.Capabilities, "device-resource-executor-v1") {
+	if len(job.Task.Resources.Devices) > 0 && !job.IsInteractive() && !containsText(node.Capabilities, "device-resource-executor-v1") {
+		return false
+	}
+	if job.IsInteractive() && len(job.Task.Resources.Devices) > 0 && !containsText(node.Capabilities, domain.InteractiveResourcesCapability) {
 		return false
 	}
 	for resource := range job.Task.Resources.Devices {
-		if !containsText(node.Capabilities, "device-resource-executor-v1/"+resource) {
+		if !job.IsInteractive() && !containsText(node.Capabilities, "device-resource-executor-v1/"+resource) {
 			return false
 		}
 	}
@@ -2228,13 +2395,13 @@ func selectPreemptionPlan(
 		if !nodeMatchesJob(node, preemptor) || !topologyFitsJob(node, preemptor, topology) {
 			continue
 		}
-		available, err := node.Allocatable.Subtract(node.Allocated)
+		available, err := availableForJob(node, preemptor)
 		if err != nil {
 			continue
 		}
 		candidates := make([]domain.Job, 0)
 		for _, candidate := range jobs {
-			if candidate.NodeID != node.ID || candidate.Priority >= preemptor.Priority ||
+			if candidate.IsInteractive() || candidate.NodeID != node.ID || candidate.Priority >= preemptor.Priority ||
 				(candidate.Status != domain.JobStatusAssigned && candidate.Status != domain.JobStatusRunning) ||
 				candidate.PreemptedByJobID != "" {
 				continue
@@ -2425,6 +2592,44 @@ func topologyFitsJob(node domain.Node, job domain.Job, snapshot *domain.Topology
 	return minimum <= 0 || nodeNetworkCapacity(node.ID, snapshot) >= minimum
 }
 
+// topologyCapacities builds the same per-node view as nodeNetworkCapacity
+// for a fleet-wide decision, including the health-first legacy edge ranking.
+func topologyCapacities(snapshot *domain.TopologySnapshot) map[string]int64 {
+	if snapshot == nil {
+		return nil
+	}
+	capacities := make(map[string]int64)
+	if len(snapshot.PathSelections) > 0 {
+		for _, p := range snapshot.PathSelections {
+			capacities[p.SourceID] = max(capacities[p.SourceID], p.EffectiveCapacityBits)
+			capacities[p.TargetID] = max(capacities[p.TargetID], p.EffectiveCapacityBits)
+		}
+		return capacities
+	}
+	type link struct {
+		health int
+		bits   int64
+	}
+	best := make(map[[2]string]link, len(snapshot.Edges))
+	for _, e := range snapshot.Edges {
+		if e.Health == "critical" {
+			continue
+		}
+		key := topologyPairKey(e.SourceID, e.TargetID)
+		rank := topologyHealthRank(e.Health)
+		prev := best[key]
+		if rank > prev.health || rank == prev.health && e.CapacityBits > prev.bits {
+			best[key] = link{rank, e.CapacityBits}
+		}
+	}
+	for pair, l := range best {
+		for _, id := range pair {
+			capacities[id] = max(capacities[id], l.bits)
+		}
+	}
+	return capacities
+}
+
 func nodeNetworkCapacity(nodeID string, snapshot *domain.TopologySnapshot) int64 {
 	if snapshot == nil {
 		return 0
@@ -2504,7 +2709,7 @@ func nodePressure(node domain.Node) float64 {
 func validateSubmission(request SubmitRequest) error {
 	if !validText(strings.TrimSpace(request.ProjectID), 128, false) || !validText(strings.TrimSpace(request.Queue), 128, true) || request.Priority < -1000 || request.Priority > 1000 ||
 		request.MaxAttempts < 0 || request.MaxAttempts > 100 || request.StorageQuotaBytes < 0 ||
-		request.ArrayIndex < 0 || request.ArraySize < 0 || request.ArraySize > 1000 ||
+		request.BatchConcurrency < 0 || request.BatchConcurrency > 1000 || (request.BatchConcurrency > 0 && request.ArraySize == 0) || request.ArrayIndex < 0 || request.ArraySize < 0 || request.ArraySize > 1000 ||
 		(request.ArraySize > 0 && !validText(request.ArrayID, 256, false)) ||
 		len(request.Dependencies) > 64 {
 		return ErrInvalidJob
@@ -2619,7 +2824,7 @@ func validateSubmission(request SubmitRequest) error {
 		}
 	}
 	for name, value := range request.Task.Environment {
-		if !validText(name, 256, false) || strings.ContainsAny(name, "=") || !validText(value, 8192, true) {
+		if strings.HasPrefix(name, "XIRANG_MPI_") || !validText(name, 256, false) || strings.ContainsAny(name, "=") || !validText(value, 8192, true) {
 			return ErrInvalidJob
 		}
 	}
@@ -2743,6 +2948,7 @@ func cloneTask(task domain.TaskSpec) domain.TaskSpec {
 	cloned := task
 	cloned.Arguments = append([]string(nil), task.Arguments...)
 	cloned.Environment = cloneStrings(task.Environment)
+	cloned.Placement.BatchCandidates = slices.Clone(task.Placement.BatchCandidates)
 	cloned.Placement.RequiredLabels = cloneStrings(task.Placement.RequiredLabels)
 	cloned.Placement.RequiredTopology = cloneStrings(task.Placement.RequiredTopology)
 	cloned.Placement.ExcludedNodeIDs = append([]string(nil), task.Placement.ExcludedNodeIDs...)

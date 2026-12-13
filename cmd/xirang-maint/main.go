@@ -33,8 +33,14 @@ func main() {
 		fmt.Printf("%s maintenance %s\n", version.Name, version.Version)
 		return
 	}
-	if len(os.Args) < 3 || (os.Args[1] != "verify" && os.Args[1] != "restore" && os.Args[1] != "import-postgresql") {
-		fmt.Fprintln(os.Stderr, "usage: xirang-maint verify <backup-directory> | restore <backup-directory> <data-directory> | import-postgresql <backup-directory> <dsn-file> <namespace> | version")
+	if len(os.Args) >= 2 && os.Args[1] == "prepare-owner-storage" {
+		if err := prepareOwnerStorage(os.Args[2:]); err != nil {
+			fail(err)
+		}
+		return
+	}
+	if len(os.Args) < 3 || (os.Args[1] != "verify" && os.Args[1] != "restore" && os.Args[1] != "import-postgresql" && os.Args[1] != "plan-owner-storage") {
+		fmt.Fprintln(os.Stderr, "usage: xirang-maint verify <backup-directory> | restore <backup-directory> <data-directory> | import-postgresql <backup-directory> <dsn-file> <namespace> | plan-owner-storage <backup-directory> <space-id> <volume-snapshot-directory> | prepare-owner-storage <space-id> <legacy-source> <backing-mount> <generation> [reviewed-plan.json] | version")
 		os.Exit(2)
 	}
 	backupPath, err := filepath.Abs(os.Args[2])
@@ -63,6 +69,19 @@ func main() {
 	verified, err := service.Verify(context.Background(), filepath.Base(backupPath))
 	if err != nil {
 		fail(err)
+	}
+	if os.Args[1] == "plan-owner-storage" {
+		if len(os.Args) != 5 {
+			fail(errors.New("plan-owner-storage requires a verified backup, space ID and mounted volume snapshot"))
+		}
+		plan, err := inventoryOwnerStorage(backupPath, os.Args[3], os.Args[4])
+		if err != nil {
+			fail(err)
+		}
+		if err := json.NewEncoder(os.Stdout).Encode(plan); err != nil {
+			fail(err)
+		}
+		return
 	}
 	if os.Args[1] == "verify" {
 		fmt.Printf("%s verified: %d databases, schema %d\n", verified.ID, len(verified.Files), verified.SchemaVersion)

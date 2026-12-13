@@ -4,6 +4,7 @@ package agent
 
 import (
 	"bufio"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -12,8 +13,12 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 
+	"github.com/xirang-grid/xirang/internal/cpuplacement"
+	"github.com/xirang-grid/xirang/internal/domain"
+	"github.com/xirang-grid/xirang/internal/rocm"
 	"github.com/xirang-grid/xirang/pkg/version"
 )
 
@@ -128,8 +133,30 @@ func availableFilesystemBytes() int64 {
 }
 
 func collectAccelerators(drmRoot, nvidiaRoot string) []DeviceInventory {
+	return collectAcceleratorsAt(drmRoot, nvidiaRoot, rocm.SysKFD)
+}
+
+func collectAcceleratorsAt(drmRoot, nvidiaRoot, kfdRoot string) []DeviceInventory {
 	devices := make([]DeviceInventory, 0)
+	rocmCards, _ := rocm.Discover(kfdRoot, drmRoot)
+	amdByPCI := map[string]rocm.Device{}
+	for _, d := range rocmCards {
+		amdByPCI[d.PCI] = d
+	}
 	nvidiaDetails := map[string]nvidiaGPU{}
+	// Drivers can omit an explicit node yet supply an unambiguous PCI-local
+	// CPU list. Report the same locality used for admission to the scheduler.
+	topology := sync.OnceValue(func() cpuplacement.Locality { return cpuplacement.HostLocality("/sys") })
+	pciNode := func(address, nodeFile string) string {
+		if value := normalizedNUMANode(readText(nodeFile)); value != "" {
+			return value
+		}
+		node, known := cpuplacement.PCINode("/sys", address, topology())
+		if !known {
+			return ""
+		}
+		return strconv.Itoa(node)
+	}
 	for _, gpu := range detectNVIDIAGPUs(false) {
 		nvidiaDetails[gpu.PCIAddress] = gpu
 	}
@@ -142,7 +169,7 @@ func collectAccelerators(drmRoot, nvidiaRoot string) []DeviceInventory {
 				if minor := information["Device Minor"]; minor != "" {
 					attributes["devicePath"] = "/dev/nvidia" + minor
 				}
-				if numa := normalizedNUMANode(readText(filepath.Join("/sys/bus/pci/devices", entry.Name(), "numa_node"))); numa != "" {
+				if numa := pciNode(entry.Name(), filepath.Join("/sys/bus/pci/devices", entry.Name(), "numa_node")); numa != "" {
 					attributes["numaNode"] = numa
 				}
 				model := ""
@@ -176,13 +203,14 @@ func collectAccelerators(drmRoot, nvidiaRoot string) []DeviceInventory {
 			}
 		}
 	}
+	pciModels := sync.OnceValue(pciDisplayModels)
 	if entries, err := os.ReadDir(drmRoot); err == nil {
 		for _, entry := range entries {
 			if !strings.HasPrefix(entry.Name(), "renderD") {
 				continue
 			}
 			vendorID := strings.TrimSpace(readText(filepath.Join(drmRoot, entry.Name(), "device", "vendor")))
-			vendor := map[string]string{"0x1002": "amd", "0x10de": "nvidia", "0x8086": "intel"}[vendorID]
+			vendor := drmGPUVendor(filepath.Join(drmRoot, entry.Name(), "device"), vendorID)
 			if vendor == "" {
 				continue
 			}
@@ -192,7 +220,7 @@ func collectAccelerators(drmRoot, nvidiaRoot string) []DeviceInventory {
 				pciAddress = filepath.Base(resolved)
 			}
 			attributes := map[string]string{"vendorId": vendorID, "pciDeviceId": deviceID, "pciAddress": pciAddress, "devicePath": filepath.Join("/dev/dri", entry.Name())}
-			if numa := normalizedNUMANode(readText(filepath.Join(drmRoot, entry.Name(), "device", "numa_node"))); numa != "" {
+			if numa := pciNode(pciAddress, filepath.Join(drmRoot, entry.Name(), "device", "numa_node")); numa != "" {
 				attributes["numaNode"] = numa
 			}
 			if vendor == "nvidia" {
@@ -200,8 +228,18 @@ func collectAccelerators(drmRoot, nvidiaRoot string) []DeviceInventory {
 					continue
 				}
 			}
+			resource, name := "xirang.io/drm-render", entry.Name()
+			if d, ok := amdByPCI[pciAddress]; ok && entry.Name() == fmt.Sprintf("renderD%d", d.GPU.Minor) {
+				resource, name = domain.AMDResource, d.GPU.UUID
+				attributes["uuid"] = d.GPU.UUID
+				attributes["renderMinor"] = strconv.FormatUint(uint64(d.GPU.Minor), 10)
+			}
+			model := pciModels()[normalizePCIAddress(pciAddress)]
+			if model == "" {
+				model = fallbackGPUModel(vendor, deviceID)
+			}
 			devices = append(devices, DeviceInventory{
-				ResourceName: "xirang.io/drm-render", Vendor: vendor, Model: pciDisplayModel(pciAddress, fallbackGPUModel(vendor, deviceID)), DeviceID: entry.Name(),
+				ResourceName: resource, Vendor: vendor, Model: model, DeviceID: name,
 				Attributes: attributes,
 			})
 		}

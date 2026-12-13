@@ -1,6 +1,9 @@
-import type { AlertPolicy, NodeHealthSnapshot, SystemEvent, BMCAction, ClusterBranding, AccessPrincipal, AccessRole, AccessSettings, Alert, AlertDelivery, AlertWebhookStatus, APIToken, BackupManifest, BillingRate, BuildCleanupResult, BuildRetentionPolicy, BuildWorker, ClusterJoinToken, ClusterNode, DiscoveryBootstrap, DiscoveryCandidate, DiscoveryScan, ElasticitySnapshot, Job, JobTemplate, LocalUser, NativeBuild, NodeFlowObservation, NodeInventorySnapshot, NodeResourceObservation, QueuePolicy, SharedFile, SharedSpace, SubmitJobRequest, TelemetryIntervalSettings, TopologySnapshot, UsageSummary, UserGroup, VersionInfo } from "./contracts";
+import type { Software, SoftwareRegistration, PersonalBill, CPUPlacementWarning, ClusterMaintenance, NodePowerBatch, NodePowerRequest, SharedStorageSummary, WebConsoleAction, WebConsoleStatus } from "./contracts";
+import type { StateArchive, LogRetention, AlertPolicy, NodeHealthSnapshot, SystemEvent, BMCAction, ClusterBranding, AccessPrincipal, AccessRole, AccessSettings, Alert, AlertDelivery, AlertWebhookStatus, APIToken, BackupManifest, BillingRate, BuildCleanupResult, BuildRetentionPolicy, BuildWorker, ClusterJoinToken, ClusterNode, DiscoveryBootstrap, DiscoveryCandidate, DiscoveryScan, ElasticitySnapshot, Job, JobTemplate, LocalUser, NativeBuild, NodeFlowObservation, NodeInventorySnapshot, NodeResourceObservation, QueuePolicy, SharedFile, SharedSpace, SubmitJobRequest, TelemetryIntervalSettings, TopologySnapshot, UsageSummary, UserGroup, VersionInfo } from "./contracts";
 
 type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+
+import type { InteractiveIdentity, InteractiveWorkspace, ResourceVector } from "./contracts";
 
 type RequestOptions = {
   /** Bearer credential. Omitted for the pre-authentication endpoints. */
@@ -119,8 +122,8 @@ export async function getSetupStatus(): Promise<boolean> {
   return payload.setupRequired;
 }
 
-export function setupAdmin(payload: { username: string; password: string; displayName: string }): Promise<void> {
-  return requestVoid("/api/v1/setup/admin", { method: "POST", json: payload, label: "Setup" });
+export function setupAdmin(payload: { username: string; password: string; displayName: string }, setupToken: string): Promise<void> {
+  return requestVoid("/api/v1/setup/admin", { method: "POST", json: payload, token: setupToken, label: "Setup" });
 }
 
 export function registerLocalUser(payload: { username: string; password: string; displayName: string }): Promise<void> {
@@ -164,6 +167,28 @@ export function getPrincipal(token: string, signal?: AbortSignal): Promise<Acces
 
 // System settings
 
+export function getLogRetention(token: string, signal?: AbortSignal): Promise<LogRetention> {
+  return requestJSON("/api/v1/system/log-retention", { token, signal, label: "Log retention" });
+}
+
+export function setLogRetention(limitBytes: bigint, token: string, signal?: AbortSignal): Promise<LogRetention> {
+  // A large integral byte value must reach the integer API without Number's decimal rounding.
+  return requestJSON("/api/v1/system/log-retention", {
+    method: "PUT", token, signal, contentType: "application/json", body: `{"limitBytes":${limitBytes}}`, label: "Log retention",
+  });
+}
+
+export function getStateArchive(token: string, signal?: AbortSignal): Promise<StateArchive> {
+  return requestJSON("/api/v1/system/state-archive", { token, signal, label: "State archive" });
+}
+
+export function setStateArchive(limitBytes: bigint, spaceId: string, directory: string, token: string, signal?: AbortSignal): Promise<StateArchive> {
+  const body = `{"limitBytes":${limitBytes},"spaceId":${JSON.stringify(spaceId)},"directory":${JSON.stringify(directory)}}`;
+  return requestJSON("/api/v1/system/state-archive", {
+    method: "PUT", token, signal, contentType: "application/json", body, label: "State archive",
+  });
+}
+
 export function getTelemetryInterval(token: string, signal?: AbortSignal): Promise<TelemetryIntervalSettings> {
   return requestJSON<TelemetryIntervalSettings>("/api/v1/system/telemetry-interval", { token, label: "Telemetry interval API", signal });
 }
@@ -175,7 +200,7 @@ export function updateTelemetryInterval(intervalSeconds: number, token: string):
 }
 
 export function getBackups(token: string, signal?: AbortSignal): Promise<BackupManifest[]> {
-  return requestItems<BackupManifest>("/api/v1/system/backups", { token, label: "Backup API", signal });
+  return requestItems<BackupManifest>("/api/v1/system/backups?view=inventory", { token, label: "Backup API", signal });
 }
 
 export function createBackup(token: string): Promise<BackupManifest> {
@@ -192,6 +217,12 @@ export function verifyBackup(id: string, token: string): Promise<BackupManifest>
 
 export function getNodes(token: string, signal?: AbortSignal): Promise<ClusterNode[]> {
   return requestItems<ClusterNode>("/api/v1/nodes", { token, label: "Node API", signal });
+}
+
+export function updateNodeDisplayName(id: string, displayName: string, token: string): Promise<ClusterNode> {
+  return requestJSON<ClusterNode>(`/api/v1/nodes/${encodeURIComponent(id)}/display-name`, {
+    token, method: "PUT", json: { displayName }, label: "Node display name",
+  });
 }
 
 export function updateNodeConfiguration(id: string, payload: Pick<ClusterNode, "roles" | "managementAddress" | "sshUser" | "group" | "computePriority" | "managementRole">, token: string): Promise<ClusterNode> {
@@ -251,7 +282,7 @@ export function getNodeObservations(nodeId: string, token: string, limit = 100, 
 }
 
 export function watchNodes(token: string, onNode: (node: ClusterNode) => void, onOpen: () => void, signal: AbortSignal): Promise<void> {
-  return streamEvents<ClusterNode>("/api/v1/events/nodes", { token, label: "Node event stream", onEvent: onNode, onOpen, signal });
+  return streamEvents<ClusterNode>("/api/v1/events/nodes", { token, eventType: "node", label: "Node event stream", onEvent: onNode, onOpen, signal });
 }
 
 // Topology and flows
@@ -287,6 +318,17 @@ export function getSharedSpaces(token: string, signal?: AbortSignal): Promise<Sh
   return requestItems<SharedSpace>("/api/v1/shared-spaces", { token, label: "Shared space API", signal });
 }
 
+export async function getSharedStorage(token: string, signal?: AbortSignal) {
+  const result = await requestJSON<{ items?: SharedSpace[] | null; summary?: SharedStorageSummary; pendingCapacitySpaceIds?: string[] }>("/api/v1/shared-spaces?view=console", { token, label: "Shared space API", signal });
+  return { items: Array.isArray(result.items) ? result.items : [], summary: result.summary, pendingCapacitySpaceIds: result.pendingCapacitySpaceIds ?? [] };
+}
+
+export function attachOwnerVolume(id: string, generation: string, token: string): Promise<SharedSpace> {
+  return requestJSON<SharedSpace>(`/api/v1/shared-spaces/${encodeURIComponent(id)}/owner-volume`, {
+    method: "POST", token, json: { generation }, label: "Personal directories",
+  });
+}
+
 export function updateSharedSpaceQuota(id: string, quotaBytes: number, token: string): Promise<SharedSpace> {
   return requestJSON<SharedSpace>(`/api/v1/shared-spaces/${encodeURIComponent(id)}/quota`, {
     method: "PUT", token, label: "Shared capacity limit API", body: JSON.stringify({ quotaBytes }),
@@ -314,17 +356,75 @@ export function getSharedFiles(spaceId: string, path: string, token: string, sig
   });
 }
 
-export function uploadSharedFile(spaceId: string, path: string, file: File, token: string): Promise<void> {
-  return requestVoid(`/api/v1/shared-spaces/${encodeURIComponent(spaceId)}/files/content?path=${encodeURIComponent(path)}`, {
-    token, method: "PUT", body: file, contentType: "application/octet-stream", label: "Shared file upload",
+export async function streamSharedFiles(spaceId: string, path: string, token: string, signal: AbortSignal | undefined, page: (items: SharedFile[]) => void) {
+  const response = await request(`/api/v1/shared-spaces/${encodeURIComponent(spaceId)}/files?path=${encodeURIComponent(path)}`, {
+    token, label: "Shared file listing", signal, accept: "application/x-ndjson",
   });
+  if (!response.headers.get("Content-Type")?.includes("application/x-ndjson")) {
+    page((await response.json()).items || []);
+    return;
+  }
+  if (!response.body) throw new Error("file_list_failed");
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = "", done = false;
+  try {
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      buffer += chunk.value;
+      let line: number;
+      while ((line = buffer.indexOf("\n")) >= 0) {
+        const packet = JSON.parse(buffer.slice(0, line));
+        buffer = buffer.slice(line + 1);
+        if (done || packet.error) throw new Error(packet.error || "file_list_failed");
+        if (packet.done) done = true;
+        else page(packet.items || []);
+      }
+    }
+    if (!done || buffer.trim()) throw new Error("file_list_failed");
+  } finally { await reader.cancel().catch(() => {}); }
 }
 
-export async function downloadSharedFile(spaceId: string, path: string, token: string): Promise<Blob> {
-  const response = await request(`/api/v1/shared-spaces/${encodeURIComponent(spaceId)}/files/content?path=${encodeURIComponent(path)}`, {
-    token, label: "Shared file download",
+// Fetch does not expose upload progress. XHR reports bytes sent while its load
+// event separately confirms the server response.
+async function putUpload(path: string, body: Blob, token: string, label: string, progress: (loaded: number, total: number) => void, signal?: AbortSignal): Promise<Response> {
+  const response = await new Promise<Response>((resolve, reject) => {
+    signal?.throwIfAborted();
+    const xhr = new XMLHttpRequest();
+    const abort = () => xhr.abort();
+    signal?.addEventListener("abort", abort, { once: true });
+    xhr.onloadend = () => signal?.removeEventListener("abort", abort);
+    xhr.open("PUT", path);
+    xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+    xhr.setRequestHeader("Accept", "application/json");
+    xhr.setRequestHeader("Content-Type", body.type || "application/octet-stream");
+    xhr.upload.onprogress = event => progress(Math.min(event.loaded, body.size), body.size);
+    xhr.upload.onload = () => progress(body.size, body.size);
+    xhr.onload = () => {
+      if (xhr.status === 0) { reject(new Error(`${label}: network error`)); return; }
+      resolve(new Response(xhr.responseText || null, { status: xhr.status }));
+    };
+    xhr.onerror = () => reject(new Error(`${label}: network error`));
+    xhr.onabort = () => reject(new DOMException("Upload aborted", "AbortError"));
+    progress(0, body.size);
+    xhr.send(body);
   });
-  return response.blob();
+  if (!response.ok) throw new ApiRequestError(await apiError(response, label), response.status);
+  return response;
+}
+
+export async function uploadSharedFile(spaceId: string, path: string, file: File, token: string, onProgress?: (loaded: number) => void, exclusive = false, signal?: AbortSignal): Promise<void> {
+  const url = `/api/v1/shared-spaces/${encodeURIComponent(spaceId)}/files/content?path=${encodeURIComponent(path)}` + (exclusive ? "&mode=create" : "");
+  if (onProgress) {
+    await putUpload(url, file.slice(0, file.size, "application/octet-stream"), token, "Shared file upload", onProgress, signal);
+  } else {
+    await requestVoid(url, { token, signal, method: "PUT", body: file, contentType: "application/octet-stream", label: "Shared file upload" });
+  }
+}
+
+export async function downloadSharedFile(spaceId: string, path: string, token: string, archive = false, signal?: AbortSignal): Promise<Response> {
+  const url = `/api/v1/shared-spaces/${encodeURIComponent(spaceId)}/files/content?path=${encodeURIComponent(path)}`;
+  return request(url + (archive ? "&archive=zip" : ""), { token, signal, label: "Shared file download", accept: archive ? "application/zip" : "application/octet-stream" });
 }
 
 export async function downloadBuildSBOM(uri: string, token: string): Promise<Blob> {
@@ -343,6 +443,12 @@ export function createSharedDirectory(spaceId: string, path: string, token: stri
   });
 }
 
+export function copySharedFile(spaceId: string, oldPath: string, newPath: string, token: string, directory = false): Promise<void> {
+  return requestVoid(`/api/v1/shared-spaces/${encodeURIComponent(spaceId)}/files/copy${directory ? "?directory=true" : ""}`, {
+    token, method: "POST", json: { oldPath, newPath }, label: "Shared file copy",
+  });
+}
+
 export function renameSharedFile(spaceId: string, oldPath: string, newPath: string, token: string): Promise<void> {
   return requestVoid(`/api/v1/shared-spaces/${encodeURIComponent(spaceId)}/files/rename`, {
     token, method: "POST", json: { oldPath, newPath }, label: "Shared file rename",
@@ -357,28 +463,72 @@ export function deleteSharedFile(spaceId: string, path: string, token: string): 
 
 // Terminal
 
-export async function createTerminalTicket(nodeId: string, token: string): Promise<string> {
+export async function createTerminalTicket(nodeId: string, token: string, signal?: AbortSignal, jobId?: string): Promise<string> {
   const payload = await requestJSON<{ ticket: string }>("/api/v1/terminal/tickets", {
-    token, method: "POST", json: { nodeId }, label: "Terminal ticket API",
+    token, method: "POST", json: { nodeId, jobId }, label: "Terminal ticket API", signal,
   });
   return payload.ticket;
+}
+
+export function getInteractiveIdentities(token: string, signal?: AbortSignal): Promise<InteractiveIdentity[]> {
+  return requestItems<InteractiveIdentity>("/api/v1/terminal/identities", { token, signal, label: "Managed terminal identities" });
+}
+
+export function getInteractiveAllocations(token: string, signal?: AbortSignal): Promise<Job[]> {
+  return requestItems<Job>("/api/v1/terminal/allocations", { token, signal, label: "Interactive workloads" });
+}
+
+export interface TerminalQuotaRequest {
+  nodeId: string;
+  jobId?: string;
+  timeoutSeconds?: number;
+  resources: ResourceVector;
+  exclusiveCores: number;
+}
+
+export interface TerminalQuotaResult {
+  allowed: boolean;
+  violation?: { field: string; total: number; limit: number };
+}
+
+export function checkTerminalQuota(token: string, input: TerminalQuotaRequest, signal?: AbortSignal): Promise<TerminalQuotaResult> {
+  return requestJSON<TerminalQuotaResult>("/api/v1/terminal/quota-check", { token, method: "POST", json: input, signal, label: "Compute quota" });
+}
+
+export function createInteractiveAllocation(token: string, input: { nodeId: string; resources: ResourceVector; timeoutSeconds: number; exclusiveCores?: number }, signal?: AbortSignal): Promise<Job> {
+  return requestJSON<Job>("/api/v1/terminal/allocations", { token, signal, method: "POST", json: input, label: "Interactive workload creation" });
+}
+
+export function stopInteractiveAllocation(token: string, id: string): Promise<Job> {
+  return requestJSON<Job>(`/api/v1/terminal/allocations/${encodeURIComponent(id)}`, { token, method: "DELETE", label: "End interactive workload" });
+}
+
+export function resizeInteractiveAllocation(token: string, id: string, input: { previousRevision: number; resources: ResourceVector; exclusiveCores: number }): Promise<Job> {
+ return requestJSON<Job>(`/api/v1/terminal/allocations/${encodeURIComponent(id)}`, { token, method: "PATCH", json: input, label: "Resize interactive workload" });
+}
+export function getInteractiveWorkspaces(token: string, signal?: AbortSignal): Promise<InteractiveWorkspace[]> {
+ return requestItems<InteractiveWorkspace>("/api/v1/terminal/workspaces", { token, signal, label: "Managed workspaces" });
 }
 
 // Jobs
 
 export function getJobs(token: string, limit = 250, signal?: AbortSignal): Promise<Job[]> {
-  return requestItems<Job>(`/api/v1/jobs?limit=${limit}`, { token, label: "Job API", signal });
+  return requestItems<Job>(`/api/v1/jobs?limit=${limit}&view=summary`, { token, label: "Job API", signal });
 }
 
 export function submitJob(payload: SubmitJobRequest, token: string): Promise<Job> {
   return requestJSON<Job>("/api/v1/jobs", { token, method: "POST", json: payload, label: "Job submission" });
 }
 
-export async function submitJobScript(script: string, token: string): Promise<Job[]> {
+export function previewJobCPUSharing(script: string, token: string, signal: AbortSignal): Promise<CPUPlacementWarning[]> {
+  return requestItems<CPUPlacementWarning>("/api/v1/jobs/script/cpu-preview", { token, method: "POST", json: { script }, signal, label: "CPU placement preview" });
+}
+
+export async function submitJobScript(script: string, token: string, requestId?: string): Promise<Job[]> {
   // A script may expand into a job array, so the endpoint answers with either
   // a single job or an envelope of them.
   const payload = await requestJSON<Job | { items: Job[] }>("/api/v1/jobs/script", {
-    token, method: "POST", json: { script }, label: "Job script submission",
+    token, method: "POST", json: { script, requestId }, label: "Job script submission",
   });
   return "items" in payload ? payload.items : [payload];
 }
@@ -468,13 +618,21 @@ export function getClusterJoinToken(token: string, reset = false): Promise<Clust
   });
 }
 
+export function getSoftware(token: string, signal?: AbortSignal): Promise<Software[]> {
+  return requestItems<Software>("/api/v1/software", { token, signal, label: "Software library" });
+}
+
+export function registerSoftware(json: SoftwareRegistration, token: string): Promise<Software> {
+  return requestJSON<Software>("/api/v1/software", { token, method: "POST", json, label: "Software registration" });
+}
+
 // Native builds
 
-export async function getBuildState(token: string, signal?: AbortSignal): Promise<{ builds: NativeBuild[]; workers: BuildWorker[]; retention: BuildRetentionPolicy }> {
+export async function getBuildState(token: string, includeRetention: boolean, signal?: AbortSignal): Promise<{ builds: NativeBuild[]; workers: BuildWorker[]; retention?: BuildRetentionPolicy }> {
   const [builds, workers, retention] = await Promise.all([
     requestItems<NativeBuild>("/api/v1/builds?limit=100", { token, label: "Build API", signal }),
     requestItems<BuildWorker>("/api/v1/build-workers", { token, label: "Build API", signal }),
-    requestJSON<BuildRetentionPolicy>("/api/v1/build-retention", { token, label: "Build API", signal }),
+    includeRetention ? requestJSON<BuildRetentionPolicy>("/api/v1/build-retention", { token, label: "Build API", signal }) : undefined,
   ]);
   return { builds, workers, retention };
 }
@@ -507,6 +665,15 @@ export function updateBuildRetention(policy: BuildRetentionPolicy, token: string
 
 // Access control
 
+export function getLocalUsers(token: string, signal?: AbortSignal): Promise<LocalUser[]> {
+  return requestItems<LocalUser>("/api/v1/access/users", { token, signal, label: "User accounts" });
+}
+
+
+export function getUserGroups(token: string, signal?: AbortSignal): Promise<UserGroup[]> {
+  return requestItems<UserGroup>("/api/v1/access/groups", { token, signal, label: "User groups" });
+}
+
 export async function getAccessState(token: string, signal?: AbortSignal): Promise<{ principal: AccessPrincipal; roles: AccessRole[]; tokens: APIToken[]; users: LocalUser[]; groups: UserGroup[]; settings: AccessSettings }> {
   const label = "Access API";
   const [principal, roles, tokens, users, groups, settings] = await Promise.all([
@@ -514,7 +681,7 @@ export async function getAccessState(token: string, signal?: AbortSignal): Promi
     requestItems<AccessRole>("/api/v1/access/roles", { token, label, signal }),
     requestItems<APIToken>("/api/v1/access/tokens", { token, label, signal }),
     requestItems<LocalUser>("/api/v1/access/users", { token, label, signal }),
-    requestItems<UserGroup>("/api/v1/access/groups", { token, label, signal }),
+    getUserGroups(token, signal),
     requestJSON<AccessSettings>("/api/v1/access/settings", { token, label, signal }),
   ]);
   return { principal, roles, tokens, users, groups, settings };
@@ -523,6 +690,12 @@ export async function getAccessState(token: string, signal?: AbortSignal): Promi
 export function updateAccessSettings(defaultUserGroupId: string, token: string): Promise<AccessSettings> {
   return requestJSON<AccessSettings>("/api/v1/access/settings", {
     token, method: "PUT", json: { defaultUserGroupId }, label: "Access settings update",
+  });
+}
+
+export function updateManagedAccountEmail(id: string, expectedEmail: string, email: string, token: string): Promise<LocalUser> {
+  return requestJSON<LocalUser>(`/api/v1/access/users/${encodeURIComponent(id)}/email`, {
+    token, method: "PUT", json: { expectedEmail, email }, label: "Account email update",
   });
 }
 
@@ -624,7 +797,12 @@ export function createBillingRate(token: string, rate: BillingRate): Promise<Bil
 export function getClusterBranding(signal?: AbortSignal): Promise<ClusterBranding> {
   return requestJSON("/api/v1/cluster/branding", { label: "Cluster branding", signal });
 }
-export function updateClusterBranding(value: ClusterBranding, token: string): Promise<ClusterBranding> {
+export async function updateClusterBranding(value: ClusterBranding, token: string, onProgress?: (loaded: number, total: number) => void): Promise<ClusterBranding> {
+  if (onProgress) {
+    const payload = new Blob([JSON.stringify(value)], { type: "application/json" });
+    const response = await putUpload("/api/v1/cluster/branding", payload, token, "Update cluster branding", onProgress);
+    return response.json() as Promise<ClusterBranding>;
+  }
   return requestJSON("/api/v1/cluster/branding", { label: "Update cluster branding", token, method: "PUT", json: value });
 }
 
@@ -650,4 +828,78 @@ export function getAlertPolicy(token: string, signal?: AbortSignal): Promise<Ale
 
 export function updateAlertPolicy(value: AlertPolicy, token: string): Promise<AlertPolicy> {
   return requestJSON<AlertPolicy>("/api/v1/alert-policy", { token, method: "PUT", json: value, label: "Alert policy API" });
+}
+
+export function requestNodePower(input: NodePowerRequest, token: string): Promise<NodePowerBatch> {
+  return requestJSON("/api/v1/system/power-actions", { method: "POST", label: "Request node power action", token, json: input });
+}
+
+export function getNodePower(id: string, token: string, signal?: AbortSignal): Promise<NodePowerBatch> {
+  return requestJSON(`/api/v1/system/power-actions/${encodeURIComponent(id)}`, { label: "Read node power action", token, signal });
+}
+
+export function getMailSettings(token: string): Promise<import("./contracts").MailSettings> {
+  return requestJSON("/api/v1/system/mail", { token, label: "Email settings" });
+}
+export function saveMailSettings(settings: import("./contracts").MailSettings, password: string | undefined, token: string) {
+  const { presets: _presets, fields: _fields, ...configuration } = settings;
+  return requestVoid("/api/v1/system/mail", { method: "PUT", token, json: { ...configuration, password }, label: "Email settings" });
+}
+export function announceByMail(id: string, title: string, message: string, token: string) {
+  return requestVoid("/api/v1/system/mail/announcements", { method: "POST", token, json: { id, title, message }, label: "Announcement" });
+}
+export function saveMyDisplayName(displayName: string, token: string): Promise<{displayName: string}> {
+  return requestJSON("/api/v1/access/me/profile", { token, method: "PATCH", json: { displayName }, label: "Display name" });
+}
+export function getPersonalBill(date: string, token: string, signal: AbortSignal): Promise<PersonalBill> {
+  return requestJSON("/api/v1/accounting/me/bill?" + new URLSearchParams({ date }), { token, signal, label: "Personal bill" });
+}
+export function getAccountEmail(token: string): Promise<{email: string; verified: boolean}> {
+  return requestJSON("/api/v1/access/me/email", { token, label: "Account email" });
+}
+export function saveAccountEmail(email: string, password: string, token: string) {
+  return requestVoid("/api/v1/access/me/email", { method: "PUT", token, json: { email, password }, label: "Account email" });
+}
+export function verifyAccountEmail(username: string, code: string) {
+  return requestVoid("/api/v1/auth/email/verify", { method: "POST", json: { username, code }, label: "Email verification" });
+}
+export function forgotPassword(username: string, email: string) {
+  return requestVoid("/api/v1/auth/password/forgot", { method: "POST", json: { username, email }, label: "Password recovery" });
+}
+export function resetPassword(username: string, code: string, password: string) {
+  return requestVoid("/api/v1/auth/password/reset", { method: "POST", json: { username, code, password }, label: "Password reset" });
+}
+export function getMailStatus(token: string): Promise<{ queued: number; retrying: number; lastAccepted?: string; lastFailure?: string; lastFailureDetail?: { stage: string; smtpCode?: number } }> {
+  return requestJSON("/api/v1/system/mail/status", { token, label: "Mail delivery status" });
+}
+
+export function getMaintenance(token: string, signal?: AbortSignal): Promise<ClusterMaintenance> {
+  return requestJSON("/api/v1/system/maintenance", { label: "Read cluster maintenance", token, signal });
+}
+export function setMaintenance(active: boolean, revision: number, token: string): Promise<ClusterMaintenance> {
+  return requestJSON("/api/v1/system/maintenance", { method: "PUT", label: "Change cluster maintenance", token, json: { active, revision, confirmed: true } });
+}
+
+export function getWebConsoleStatus(token: string, signal?: AbortSignal): Promise<WebConsoleStatus> {
+  return requestJSON("/api/v1/system/web-console", { label: "Read Web console update status", token, signal });
+}
+
+export function switchWebConsole(action: WebConsoleAction, id: string, revision: number, token: string): Promise<WebConsoleStatus> {
+  return requestJSON("/api/v1/system/web-console", { method: "POST", label: "Switch Web console release", token, json: { action, id, revision, confirmed: true } });
+}
+
+export interface FleetSample {
+  observations: NodeResourceObservation[];
+  inventory?: NodeInventorySnapshot;
+}
+
+export function getFleetSamples(ids: string[], inventory: boolean, token: string, signal?: AbortSignal) {
+  const query = new URLSearchParams(ids.map(id => ["node", id]));
+  if (inventory) query.set("inventory", "1");
+  return requestJSON<Record<string, FleetSample>>(`/api/v1/telemetry/fleet?${query}`, { token, signal, label: "Fleet telemetry" });
+}
+
+export function getFleetHealth(ids: string[], token: string, signal?: AbortSignal) {
+  const query = new URLSearchParams(ids.map(id => ["node", id]));
+  return requestJSON<Record<string, NodeHealthSnapshot | null>>(`/api/v1/health/fleet?${query}`, { token, signal, label: "Fleet health" });
 }

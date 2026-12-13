@@ -15,7 +15,7 @@ UMask=0077
 NoNewPrivileges=true
 AmbientCapabilities=CAP_CHOWN CAP_SETGID CAP_SETUID
 CapabilityBoundingSet=CAP_CHOWN CAP_SETGID CAP_SETUID
-Delegate=cpu memory pids
+Delegate=cpu memory pids cpuset
 PrivateTmp=true
 PrivateDevices=true
 ProtectSystem=strict
@@ -24,7 +24,8 @@ ReadWritePaths=/var/lib/xirang /var/lib/xirang-build/locks
 LockPersonality=true
 ProtectKernelModules=true
 ProtectKernelTunables=true
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# The shared network-path policy uses read-only netlink route queries.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 
 [Install]
 WantedBy=multi-user.target

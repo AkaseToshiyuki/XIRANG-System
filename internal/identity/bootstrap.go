@@ -38,6 +38,29 @@ func LoadOrCreateAdminToken(path string) (string, bool, error) {
 	return token, true, nil
 }
 
+// NewSetupToken rotates the installation-only credential whenever an empty
+// controller starts. Rename keeps its contents private across interrupted writes.
+func NewSetupToken(dir string) (string, error) {
+	f, err := os.CreateTemp(dir, ".setup-token-*")
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(f.Name())
+	token := rand.Text()
+	_, err = f.WriteString(token + "\n")
+	closeErr := f.Close()
+	if err != nil {
+		return "", err
+	}
+	if closeErr != nil {
+		return "", closeErr
+	}
+	if err := os.Rename(f.Name(), filepath.Join(dir, "setup.token")); err != nil {
+		return "", err
+	}
+	return token, nil
+}
+
 func AuthenticateBearer(header, expected string) bool {
 	prefix := "Bearer "
 	if !strings.HasPrefix(header, prefix) {

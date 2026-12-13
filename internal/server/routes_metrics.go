@@ -112,6 +112,9 @@ func renderMetrics(nodes []domain.Node, latest map[string]domain.NodeResourceObs
 		gauge("used_memory_bytes", "Observed host memory use in bytes.", float64(observation.UsedMemoryBytes))
 		add("xirang_node_network_received_bytes_total", "Host cumulative received bytes; may reset on reboot or interface changes.", "counter", node.ID, float64(observation.ReceivedBytes))
 		add("xirang_node_network_transmitted_bytes_total", "Host cumulative transmitted bytes; may reset on reboot or interface changes.", "counter", node.ID, float64(observation.TransmittedBytes))
+		if control, ok := observation.SeparateCPUControl(); ok {
+			gauge("cpu_control_temperature_degrees", "AMD Tctl cooling-control value in degrees.", control)
+		}
 		gauge("cpu_temperature_available", "Whether the latest fresh CPU temperature reading is available.", boolMetric(observation.CPUTemperatureAvailable))
 		if observation.CPUTemperatureAvailable {
 			gauge("cpu_temperature_celsius", "Reported CPU temperature; not an independent calibration.", observation.CPUTemperatureC)

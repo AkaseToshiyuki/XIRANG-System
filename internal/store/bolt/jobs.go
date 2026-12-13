@@ -3,6 +3,9 @@ package bolt
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,15 +19,152 @@ import (
 )
 
 func (store *Store) CreateJob(ctx context.Context, job domain.Job) error {
-	if err := ctx.Err(); err != nil {
-		return err
+	_, err := store.CreateJobs(ctx, []domain.Job{job}, "", "")
+	return err
+}
+
+type submissionReceipt struct {
+	Digest string
+	IDs    []string
+}
+
+var scriptReceipts = []byte("job-script-receipts-v1")
+
+func readReceipt(tx *bbolt.Tx, b *bbolt.Bucket, key []byte, owner, digest string) ([]domain.Job, error) {
+	if b == nil {
+		return nil, nil
 	}
-	return store.database.Update(func(tx *bbolt.Tx) error {
-		if tx.Bucket(jobsBucket).Get([]byte(job.ID)) != nil {
-			return scheduler.ErrConflict
+	raw := b.Get(key)
+	if raw == nil {
+		return nil, nil
+	}
+	var receipt submissionReceipt
+	if err := json.Unmarshal(raw, &receipt); err != nil {
+		return nil, err
+	}
+	if receipt.Digest != digest || len(receipt.IDs) == 0 {
+		return nil, scheduler.ErrConflict
+	}
+	result := make([]domain.Job, len(receipt.IDs))
+	for i, id := range receipt.IDs {
+		job, err := jobFromBucket(tx, id)
+		if err != nil {
+			return nil, err
 		}
-		return putJob(tx, job)
+		if job.OwnerID != owner {
+			return nil, scheduler.ErrConflict
+		}
+		result[i] = job
+	}
+	return result, nil
+}
+
+// ReplaySubmission can answer a lost response without resolving an application
+// or rereading a mutable manifest. CreateJobs repeats this check atomically.
+func (store *Store) ReplaySubmission(ctx context.Context, owner, key, digest string) ([]domain.Job, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	hash := sha256.Sum256([]byte(owner + "\x00" + key))
+	var result []domain.Job
+	err := store.database.View(func(tx *bbolt.Tx) error {
+		var err error
+		result, err = readReceipt(tx, tx.Bucket(scriptReceipts), hash[:], owner, digest)
+		return err
 	})
+	return result, err
+}
+
+// Idempotency is scoped to the authenticated owner. A receipt contains only
+// job IDs and a digest. It cannot disclose another owner's result or request.
+func (store *Store) CreateJobs(ctx context.Context, jobs []domain.Job, key, digest string) ([]domain.Job, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if len(jobs) == 0 || len(jobs) > 1000 || len(key) > 128 || (key != "" && len(digest) != 64) {
+		return nil, scheduler.ErrInvalidJob
+	}
+	first := jobs[0]
+	result := jobs
+	err := store.database.Update(func(tx *bbolt.Tx) error {
+		var bucket *bbolt.Bucket
+		hash := sha256.Sum256([]byte(first.OwnerID + "\x00" + key))
+		if key != "" {
+			var err error
+			bucket, err = tx.CreateBucketIfNotExists(scriptReceipts)
+			if err != nil {
+				return err
+			}
+			prior, err := readReceipt(tx, bucket, hash[:], first.OwnerID, digest)
+			if err != nil || prior != nil {
+				result = prior
+				return err
+			}
+		}
+		if err := admitWork(tx); err != nil {
+			return err
+		}
+		if len(jobs) > 1 && (first.ArrayID == "" || int(first.ArraySize) != len(jobs)) {
+			return scheduler.ErrInvalidJob
+		}
+		if err := checkAdmission(tx, first, jobs[1:]); err != nil {
+			return err
+		}
+		receipt := submissionReceipt{Digest: digest}
+		for _, job := range jobs {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if job.ID == "" || job.IsInteractive() || job.ArrayID != first.ArrayID || job.OwnerID != first.OwnerID || job.Queue != first.Queue || job.Priority != first.Priority || job.Task.Timeout != first.Task.Timeout || job.BatchConcurrency != first.BatchConcurrency || job.Status != first.Status {
+				return scheduler.ErrInvalidJob
+			}
+			if tx.Bucket(jobsBucket).Get([]byte(job.ID)) != nil {
+				return scheduler.ErrConflict
+			}
+			if err := putJob(tx, job); err != nil {
+				return err
+			}
+			if key != "" {
+				receipt.IDs = append(receipt.IDs, job.ID)
+			}
+		}
+		if key != "" {
+			data, err := json.Marshal(receipt)
+			if err != nil {
+				return err
+			}
+			return bucket.Put(hash[:], data)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func checkAdmission(tx *bbolt.Tx, job domain.Job, rest []domain.Job) error {
+	if tx.Bucket(jobsBucket).Get([]byte(job.ID)) != nil {
+		return scheduler.ErrConflict
+	}
+	if job.IsInteractive() {
+		return scheduler.ErrInvalidJob
+	}
+	if !job.Status.Terminal() {
+		policy, err := queuePolicy(tx, job.Queue)
+		if err != nil {
+			return err
+		}
+		if policy.AllowPreemption {
+			if err := authorizePreemptor(tx, job, policy, time.Now()); err != nil {
+				return err
+			}
+		}
+		if err := enforceOwnerAdmissionBatch(tx, job, rest); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (store *Store) GetJob(ctx context.Context, id string) (domain.Job, error) {
@@ -43,7 +183,7 @@ func (store *Store) GetJob(ctx context.Context, id string) (domain.Job, error) {
 }
 
 func (store *Store) ListJobs(ctx context.Context, limit int) ([]domain.Job, error) {
-	return store.listJobs(ctx, "", limit, false)
+	return store.listOrderedJobs(ctx, globalListing, "", limit)
 }
 
 // ListJobsForOwner returns only the given owner's jobs in the standard listing
@@ -52,21 +192,21 @@ func (store *Store) ListJobs(ctx context.Context, limit int) ([]domain.Job, erro
 // cluster's history has grown. Selecting the owner before applying the limit is
 // also what keeps a caller's page from being crowded out by other owners' jobs.
 func (store *Store) ListJobsForOwner(ctx context.Context, ownerID string, limit int) ([]domain.Job, error) {
-	return store.listOwnedJobs(ctx, ownerID, limit, false)
+	return store.listOrderedJobs(ctx, ownerListing, ownerID, limit)
 }
 
 // ListActiveJobsForOwner returns every non-terminal job belonging to an owner.
 // It is deliberately unbounded: quota accounting that silently drops jobs past
 // a fixed window under-counts usage and lets the quota be exceeded.
 func (store *Store) ListActiveJobsForOwner(ctx context.Context, ownerID string) ([]domain.Job, error) {
-	return store.listOwnedJobs(ctx, ownerID, 0, true)
+	return store.listOrderedJobs(ctx, activeOwnerListing, ownerID, 0)
 }
 
 // ListAllJobs returns every job with no limit. The scheduler needs the complete
 // history: dependency resolution has to see a prerequisite that already
 // succeeded, and fair-share accounting decays the usage of finished jobs.
 func (store *Store) ListAllJobs(ctx context.Context) ([]domain.Job, error) {
-	return store.listJobs(ctx, "", 0, false)
+	return store.listOrderedJobs(ctx, globalListing, "", 0)
 }
 
 // ListActiveJobs returns every non-terminal job in the cluster, read from the
@@ -82,6 +222,9 @@ func (store *Store) ListActiveJobs(ctx context.Context) ([]domain.Job, error) {
 		return tx.Bucket(activeJobsBucket).ForEach(func(id, _ []byte) error {
 			job, ok, err := jobByIndexedID(records, id)
 			if err != nil || !ok {
+				return err
+			}
+			if err := allocationCredential(tx, &job); err != nil {
 				return err
 			}
 			jobs = append(jobs, job)
@@ -130,42 +273,6 @@ func (store *Store) ListJobsFinishedSince(ctx context.Context, since time.Time) 
 	return jobs, nil
 }
 
-func (store *Store) listOwnedJobs(ctx context.Context, ownerID string, limit int, activeOnly bool) ([]domain.Job, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if ownerID == "" {
-		return []domain.Job{}, nil
-	}
-	jobs := make([]domain.Job, 0)
-	err := store.database.View(func(tx *bbolt.Tx) error {
-		owned := tx.Bucket(jobsByOwnerBucket).Bucket([]byte(ownerID))
-		if owned == nil {
-			return nil
-		}
-		records := tx.Bucket(jobsBucket)
-		return owned.ForEach(func(id, _ []byte) error {
-			job, ok, err := jobByIndexedID(records, id)
-			if err != nil || !ok {
-				return err
-			}
-			if activeOnly && job.Status.Terminal() {
-				return nil
-			}
-			jobs = append(jobs, job)
-			return nil
-		})
-	})
-	if err != nil {
-		return nil, err
-	}
-	sortJobsForListing(jobs)
-	if limit > 0 && len(jobs) > limit {
-		jobs = jobs[:limit]
-	}
-	return jobs, nil
-}
-
 // jobByIndexedID loads the record an index entry points at. A missing record
 // means the index outlived its job, which is reported as absent rather than as
 // an error so one stale entry cannot fail an entire listing.
@@ -181,39 +288,6 @@ func jobByIndexedID(records *bbolt.Bucket, id []byte) (domain.Job, bool, error) 
 	return job, true, nil
 }
 
-// listJobs walks the job bucket, keeping only the records the caller asked for.
-// A limit of zero or less returns every match.
-func (store *Store) listJobs(ctx context.Context, ownerID string, limit int, activeOnly bool) ([]domain.Job, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	jobs := make([]domain.Job, 0)
-	err := store.database.View(func(tx *bbolt.Tx) error {
-		return tx.Bucket(jobsBucket).ForEach(func(_, encoded []byte) error {
-			var job domain.Job
-			if err := json.Unmarshal(encoded, &job); err != nil {
-				return err
-			}
-			if ownerID != "" && job.OwnerID != ownerID {
-				return nil
-			}
-			if activeOnly && job.Status.Terminal() {
-				return nil
-			}
-			jobs = append(jobs, job)
-			return nil
-		})
-	})
-	if err != nil {
-		return nil, err
-	}
-	sortJobsForListing(jobs)
-	if limit > 0 && len(jobs) > limit {
-		jobs = jobs[:limit]
-	}
-	return jobs, nil
-}
-
 // sortJobsForListing orders queued work first by descending priority so the
 // scheduler and the console agree on what is next, then everything else newest
 // first.
@@ -227,6 +301,9 @@ func sortJobsForListing(jobs []domain.Job) {
 		}
 		if jobs[i].Status != domain.JobStatusQueued && jobs[j].Status == domain.JobStatusQueued {
 			return false
+		}
+		if jobs[i].CreatedAt.Equal(jobs[j].CreatedAt) {
+			return jobs[i].ID < jobs[j].ID
 		}
 		return jobs[i].CreatedAt.After(jobs[j].CreatedAt)
 	})
@@ -500,11 +577,14 @@ func (store *Store) AssignJob(ctx context.Context, jobID, nodeID, assignmentID s
 	}
 	var assigned domain.Job
 	err := store.database.Update(func(tx *bbolt.Tx) error {
+		if err := admitWork(tx); err != nil {
+			return err
+		}
 		job, err := jobFromBucket(tx, jobID)
 		if err != nil {
 			return err
 		}
-		if job.Status != domain.JobStatusQueued || job.AssignmentID != "" ||
+		if job.IsInteractive() || job.Status != domain.JobStatusQueued || job.AssignmentID != "" ||
 			int64(job.Attempt) >= int64(job.MaxAttempts)+int64(job.PreemptionCount) {
 			return scheduler.ErrConflict
 		}
@@ -512,8 +592,18 @@ func (store *Store) AssignJob(ctx context.Context, jobID, nodeID, assignmentID s
 		if err != nil {
 			return err
 		}
+		if err := enforceInteractiveIsolation(tx, job, node.ID); err != nil {
+			return err
+		}
 		if !scheduler.NodeFitsJob(node, job) {
 			return scheduler.ErrNoCapacity
+		}
+		job.NodeID = nodeID
+		if err := enforceNodeReservation(tx, job, nodeID, now); err != nil {
+			return err
+		}
+		if err := enforceQueueAdmission(tx, job, now); err != nil {
+			return err
 		}
 		node.Allocated = node.Allocated.Add(job.Task.Resources)
 		node.UpdatedAt = now.UTC()
@@ -540,6 +630,34 @@ func (store *Store) AssignJob(ctx context.Context, jobID, nodeID, assignmentID s
 	return assigned, err
 }
 
+// Derive the same per-attempt launch material for a replayed prepare. Never
+// put the root key on the wire, or a launch key in a serialized job.
+func allocationCredential(tx *bbolt.Tx, job *domain.Job) error {
+	a := job.Allocation
+	if a == nil || a.State != domain.AllocationStatePreparing || a.Launcher == "native" {
+		return nil
+	}
+	b := tx.Bucket(clusterSettingsBucket)
+	k := []byte("mpi-bootstrap-v1")
+	secret := b.Get(k)
+	if secret == nil {
+		if !tx.Writable() {
+			return nil
+		} // legacy allocation
+		secret = make([]byte, 32)
+		if _, err := rand.Read(secret); err != nil {
+			return err
+		}
+		if err := b.Put(k, secret); err != nil {
+			return err
+		}
+	}
+	mac := hmac.New(sha256.New, secret)
+	fmt.Fprintf(mac, "%s/%s/%d", job.ID, a.ID, a.Attempt)
+	a.LaunchKey = mac.Sum(nil)
+	return nil
+}
+
 // AssignJobAllocation performs the R3 gang reservation in one Bolt
 // transaction. No node allocation is visible unless every member still fits.
 func (store *Store) AssignJobAllocation(ctx context.Context, jobID string, allocation domain.Allocation, now time.Time) (domain.Job, error) {
@@ -548,17 +666,23 @@ func (store *Store) AssignJobAllocation(ctx context.Context, jobID string, alloc
 	}
 	var assigned domain.Job
 	err := store.database.Update(func(tx *bbolt.Tx) error {
+		if err := admitWork(tx); err != nil {
+			return err
+		}
 		job, err := jobFromBucket(tx, jobID)
 		if err != nil {
 			return err
 		}
 		parallel := job.Task.Parallel.Effective()
-		if job.Status != domain.JobStatusQueued || job.AssignmentID != "" || job.Allocation != nil ||
+		if job.IsInteractive() || job.Status != domain.JobStatusQueued || job.AssignmentID != "" || job.Allocation != nil ||
 			int64(job.Attempt) >= int64(job.MaxAttempts)+int64(job.PreemptionCount) ||
-			allocation.ID == "" || len(allocation.Members) != int(parallel.Nodes) || len(allocation.Members) < 2 {
+			allocation.ID == "" || len(allocation.Members) != int(parallel.Nodes) || !parallel.RequiresAllocation() || allocation.WorldSize != parallel.WorldSize() || allocation.Launcher != parallel.Launcher {
 			return scheduler.ErrConflict
 		}
 		seenNodes, seenAssignments := make(map[string]bool), make(map[string]bool)
+		if err := enforceQueueAdmission(tx, job, now); err != nil {
+			return err
+		}
 		nodes := make([]domain.Node, 0, len(allocation.Members))
 		for _, member := range allocation.Members {
 			if member.NodeID == "" || member.AssignmentID == "" || seenNodes[member.NodeID] || seenAssignments[member.AssignmentID] {
@@ -569,8 +693,14 @@ func (store *Store) AssignJobAllocation(ctx context.Context, jobID string, alloc
 			if err != nil {
 				return err
 			}
+			if err := enforceInteractiveIsolation(tx, job, node.ID); err != nil {
+				return err
+			}
 			if !scheduler.NodeFitsJob(node, job) {
 				return scheduler.ErrNoCapacity
+			}
+			if err := enforceNodeReservation(tx, job, node.ID, now); err != nil {
+				return err
 			}
 			nodes = append(nodes, node)
 		}
@@ -593,6 +723,9 @@ func (store *Store) AssignJobAllocation(ctx context.Context, jobID string, alloc
 			allocation.Members[index].UsageCheckpoint = domain.JobUsage{}
 		}
 		job.Allocation = &allocation
+		if err := allocationCredential(tx, &job); err != nil {
+			return err
+		}
 		job.AssignmentID, job.NodeID = allocation.Members[0].AssignmentID, allocation.Members[0].NodeID
 		job.Status, job.UpdatedAt = domain.JobStatusAssigned, updatedAt
 		job.Reason, job.BlockReason, job.ExitCode, job.StartedAt, job.FinishedAt = "preparing gang allocation", nil, 0, nil, nil
@@ -651,6 +784,23 @@ func (store *Store) RejectAssignment(ctx context.Context, jobID, assignmentID, r
 }
 
 func (store *Store) RequestJobCancellation(ctx context.Context, jobID, reason string, grace time.Duration, now time.Time) (domain.Job, bool, error) {
+	return store.requestJobCancellation(ctx, jobID, reason, grace, now, "")
+}
+
+func (store *Store) RequestInteractiveEnd(ctx context.Context, jobID string, source domain.InteractiveEndSource, now time.Time) (domain.Job, bool, error) {
+	var reason string
+	switch source {
+	case domain.InteractiveEndOwner:
+		reason = "interactive allocation ended by owner"
+	case domain.InteractiveEndAdmin:
+		reason = "interactive allocation canceled by administrator"
+	default:
+		return domain.Job{}, false, scheduler.ErrInvalidJob
+	}
+	return store.requestJobCancellation(ctx, jobID, reason, 0, now, source)
+}
+
+func (store *Store) requestJobCancellation(ctx context.Context, jobID, reason string, grace time.Duration, now time.Time, source domain.InteractiveEndSource) (domain.Job, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return domain.Job{}, false, err
 	}
@@ -661,28 +811,21 @@ func (store *Store) RequestJobCancellation(ctx context.Context, jobID, reason st
 		if err != nil {
 			return err
 		}
-		switch job.Status {
-		case domain.JobStatusQueued:
-			finished := now.UTC()
-			job.Status, job.Reason, job.UpdatedAt, job.FinishedAt = domain.JobStatusCanceled, reason, finished, &finished
-		case domain.JobStatusSuspended:
-			if job.AssignmentID == "" {
-				finished := now.UTC()
-				job.Status, job.Reason, job.BlockReason, job.SuspendedPolicyGroupIDs, job.UpdatedAt, job.FinishedAt = domain.JobStatusCanceled, reason, nil, nil, finished, &finished
-				break
+		if source != "" {
+			if job.Interactive == nil {
+				return scheduler.ErrInvalidJob
 			}
-			fallthrough
-		case domain.JobStatusAssigned, domain.JobStatusRunning, domain.JobStatusOrphaned:
-			job.Status, job.Reason, job.CancelGracePeriod, job.UpdatedAt = domain.JobStatusCanceling, reason, grace, now.UTC()
-			if job.Allocation != nil {
-				job.Allocation.State, job.Allocation.UpdatedAt = domain.AllocationStateCanceling, now.UTC()
+			if job.Status.Terminal() {
+				updated = job
+				return nil
 			}
-			dispatch = true
-		case domain.JobStatusCanceling:
-			updated = job
-			return nil
-		default:
-			return scheduler.ErrConflict
+		}
+		dispatch, err = cancelJob(&job, reason, grace, now)
+		if err != nil {
+			return err
+		}
+		if dispatch && source != "" {
+			job.Interactive.EndRequestedBy = source
 		}
 		if err := putJob(tx, job); err != nil {
 			return err
@@ -693,12 +836,40 @@ func (store *Store) RequestJobCancellation(ctx context.Context, jobID, reason st
 	return updated, dispatch, err
 }
 
+// cancelJob applies the same durable cancellation transition for a single
+// cancellation and for account retirement. Dispatch is replayed by the
+// scheduler or the interactive controller until the node acknowledges it.
+func cancelJob(job *domain.Job, reason string, grace time.Duration, now time.Time) (bool, error) {
+	switch job.Status {
+	case domain.JobStatusQueued:
+		finished := now.UTC()
+		job.Status, job.Reason, job.UpdatedAt, job.FinishedAt = domain.JobStatusCanceled, reason, finished, &finished
+	case domain.JobStatusSuspended:
+		if job.AssignmentID == "" {
+			finished := now.UTC()
+			job.Status, job.Reason, job.BlockReason, job.SuspendedPolicyGroupIDs, job.UpdatedAt, job.FinishedAt = domain.JobStatusCanceled, reason, nil, nil, finished, &finished
+			break
+		}
+		fallthrough
+	case domain.JobStatusAssigned, domain.JobStatusRunning, domain.JobStatusOrphaned:
+		job.Status, job.Reason, job.CancelGracePeriod, job.UpdatedAt = domain.JobStatusCanceling, reason, grace, now.UTC()
+		if job.Allocation != nil {
+			job.Allocation.State, job.Allocation.UpdatedAt = domain.AllocationStateCanceling, now.UTC()
+		}
+		return true, nil
+	case domain.JobStatusCanceling:
+		return false, nil
+	default:
+		return false, scheduler.ErrConflict
+	}
+	return false, nil
+}
+
 func (store *Store) RequestJobPreemption(
 	ctx context.Context,
 	preemptorID, nodeID string,
 	victimIDs []string,
 	reason string,
-	grace time.Duration,
 	now time.Time,
 ) ([]domain.Job, error) {
 	if err := ctx.Err(); err != nil {
@@ -709,12 +880,35 @@ func (store *Store) RequestJobPreemption(
 	}
 	requested := make([]domain.Job, 0, len(victimIDs))
 	err := store.database.Update(func(tx *bbolt.Tx) error {
+		if err := admitWork(tx); err != nil {
+			return err
+		}
 		preemptor, err := jobFromBucket(tx, preemptorID)
 		if err != nil {
 			return err
 		}
 		if preemptor.Status != domain.JobStatusQueued || len(preemptor.PreemptionVictims) > 0 {
 			return scheduler.ErrConflict
+		}
+		policy, err := queuePolicy(tx, preemptor.Queue)
+		if err != nil {
+			return err
+		}
+		if !policy.AllowPreemption {
+			return scheduler.ErrConflict
+		}
+		if err := authorizePreemptor(tx, preemptor, policy, now); err != nil {
+			return err
+		}
+		if err := enforceNodeReservation(tx, preemptor, nodeID, now); err != nil {
+			if errors.Is(err, scheduler.ErrNoCapacity) {
+				return scheduler.ErrConflict
+			}
+			return err
+		}
+		grace := time.Duration(policy.PreemptionGraceSeconds) * time.Second
+		if grace == 0 {
+			grace = 10 * time.Second
 		}
 		seen := make(map[string]struct{}, len(victimIDs))
 		for _, victimID := range victimIDs {
@@ -726,7 +920,18 @@ func (store *Store) RequestJobPreemption(
 			if err != nil {
 				return err
 			}
-			if victim.NodeID != nodeID || victim.Priority >= preemptor.Priority ||
+			victimPolicy, err := queuePolicy(tx, victim.Queue)
+			if err != nil {
+				return err
+			}
+			limit := victimPolicy.MaxPreemptionsPerJob
+			if limit == 0 {
+				limit = 3
+			}
+			if !victimPolicy.Preemptible || int64(victim.PreemptionCount) >= int64(limit) {
+				return scheduler.ErrConflict
+			}
+			if victim.IsInteractive() || victim.NodeID != nodeID || victim.Priority >= preemptor.Priority ||
 				(victim.Status != domain.JobStatusAssigned && victim.Status != domain.JobStatusRunning) ||
 				victim.PreemptedByJobID != "" {
 				return scheduler.ErrConflict
@@ -918,6 +1123,9 @@ func (store *Store) ApplyAssignmentReport(ctx context.Context, report domain.Ass
 		if err != nil {
 			return err
 		}
+		if job.IsInteractive() {
+			return scheduler.ErrConflict
+		}
 		if job.Allocation != nil {
 			member, ok := job.Allocation.MemberByAssignment(report.AssignmentID)
 			if !ok || member.NodeID != report.NodeID || job.Attempt != report.Attempt || job.Status.Terminal() {
@@ -933,7 +1141,10 @@ func (store *Store) ApplyAssignmentReport(ctx context.Context, report domain.Ass
 		if job.Allocation != nil {
 			gangJob, gangChanged, gangErr := applyGangAssignmentReport(tx, job, report)
 			updated, changed = gangJob, gangChanged
-			return gangErr
+			if gangErr != nil {
+				return gangErr
+			}
+			return applyLogBudget(tx)
 		}
 		if !reportChanged && job.Status != domain.JobStatusOrphaned {
 			return nil
@@ -1042,6 +1253,30 @@ func (store *Store) ApplyAssignmentReport(ctx context.Context, report domain.Ass
 	return updated, changed, err
 }
 
+// Allocation members have independent clocks and streams. Prefer the
+// launcher (rank zero) for each stream, then the first worker with output.
+// Keep the bounded original tails on the members, never concatenate them.
+// Only a snapshot accepted for its own member can change this projection.
+func refreshAllocationLogs(job *domain.Job) {
+	job.StdoutTail, job.StderrTail, job.LogsTruncated = "", "", false
+	for i := range job.Allocation.Members {
+		m := &job.Allocation.Members[i]
+		if m.LogsObservedAt == nil {
+			continue
+		}
+		if job.LogsObservedAt == nil || m.LogsObservedAt.After(*job.LogsObservedAt) {
+			job.LogsObservedAt = m.LogsObservedAt
+		}
+		if m.StdoutTail != "" && (job.StdoutTail == "" || m.NodeRank == 0) {
+			job.StdoutTail = m.StdoutTail
+		}
+		if m.StderrTail != "" && (job.StderrTail == "" || m.NodeRank == 0) {
+			job.StderrTail = m.StderrTail
+		}
+		job.LogsTruncated = job.LogsTruncated || m.LogsTruncated
+	}
+}
+
 func applyGangAssignmentReport(tx *bbolt.Tx, job domain.Job, report domain.AssignmentReport) (domain.Job, bool, error) {
 	member, ok := job.Allocation.MemberByAssignment(report.AssignmentID)
 	if !ok || member.NodeID != report.NodeID || job.Attempt != report.Attempt || job.Status.Terminal() {
@@ -1057,9 +1292,11 @@ func applyGangAssignmentReport(tx *bbolt.Tx, job domain.Job, report domain.Assig
 	observedAt := report.OccurredAt.UTC()
 	member.State, member.ExitCode, member.Reason, member.ObservedAt = report.State, report.ExitCode, report.Reason, &observedAt
 	if len(report.StdoutTail) > 0 || len(report.StderrTail) > 0 || report.LogsTruncated || report.State.Terminal() {
-		member.StdoutTail, member.StderrTail, member.LogsTruncated = report.StdoutTail, report.StderrTail, report.LogsTruncated
-		job.StdoutTail, job.StderrTail, job.LogsTruncated = report.StdoutTail, report.StderrTail, report.LogsTruncated
-		job.LogsObservedAt = &observedAt
+		if member.LogsObservedAt == nil || observedAt.After(*member.LogsObservedAt) {
+			member.StdoutTail, member.StderrTail, member.LogsTruncated = report.StdoutTail, report.StderrTail, report.LogsTruncated
+			member.LogsObservedAt = &observedAt
+			refreshAllocationLogs(&job)
+		}
 	}
 	job.UpdatedAt, job.Allocation.UpdatedAt = report.ReceivedAt.UTC(), report.ReceivedAt.UTC()
 	if report.State == domain.AssignmentStateFailed && job.Allocation.State != domain.AllocationStateCanceling {
@@ -1166,8 +1403,8 @@ func (store *Store) ApplyAssignmentLog(ctx context.Context, report domain.Assign
 			observedAt := report.ObservedAt.UTC()
 			member.StdoutTail, member.StderrTail, member.LogsTruncated = report.StdoutTail, report.StderrTail, report.LogsTruncated
 			member.LogsObservedAt = &observedAt
-			job.StdoutTail, job.StderrTail, job.LogsTruncated = report.StdoutTail, report.StderrTail, report.LogsTruncated
-			job.LogsObservedAt, job.UpdatedAt, job.Allocation.UpdatedAt = &observedAt, report.ReceivedAt.UTC(), report.ReceivedAt.UTC()
+			refreshAllocationLogs(&job)
+			job.UpdatedAt, job.Allocation.UpdatedAt = report.ReceivedAt.UTC(), report.ReceivedAt.UTC()
 			if err := putJob(tx, job); err != nil {
 				return err
 			}
@@ -1190,18 +1427,27 @@ func (store *Store) ApplyAssignmentLog(ctx context.Context, report domain.Assign
 	return updated, changed, err
 }
 
+var errNoOrphanedJobs = errors.New("no orphaned jobs to reconcile")
+
 func (store *Store) ReconcileOrphanedJobs(ctx context.Context, now time.Time) ([]domain.Job, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	changed := make([]domain.Job, 0)
 	err := store.database.Update(func(tx *bbolt.Tx) error {
-		return tx.Bucket(jobsBucket).ForEach(func(_, encoded []byte) error {
-			var job domain.Job
-			if err := json.Unmarshal(encoded, &job); err != nil {
+		records := tx.Bucket(jobsBucket)
+		if err := tx.Bucket(activeJobsBucket).ForEach(func(id, _ []byte) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			job, ok, err := jobByIndexedID(records, id)
+			if err != nil || !ok {
 				return err
 			}
 			if job.Status != domain.JobStatusAssigned && job.Status != domain.JobStatusRunning && job.Status != domain.JobStatusSuspended {
+				return nil
+			}
+			if job.IsUnassignedSuspension() {
 				return nil
 			}
 			if job.Allocation != nil {
@@ -1212,9 +1458,6 @@ func (store *Store) ReconcileOrphanedJobs(ctx context.Context, now time.Time) ([
 					}
 					if node.Status == domain.NodeStatusUnreachable || node.Status == domain.NodeStatusOffline {
 						job.Status, job.Reason, job.UpdatedAt = domain.JobStatusOrphaned, "gang member unreachable; all reservations retained until Agent reconciliation", now.UTC()
-						if err := putJob(tx, job); err != nil {
-							return err
-						}
 						changed = append(changed, job)
 						break
 					}
@@ -1229,14 +1472,33 @@ func (store *Store) ReconcileOrphanedJobs(ctx context.Context, now time.Time) ([
 				return nil
 			}
 			job.Status, job.Reason, job.UpdatedAt = domain.JobStatusOrphaned, "node unreachable; reservation retained until Agent reconciliation", now.UTC()
+			changed = append(changed, job)
+			return nil
+		}); err != nil {
+			return err
+		}
+		if len(changed) == 0 {
+			// Roll back the read-only sweep so bbolt does not write a new meta page.
+			return errNoOrphanedJobs
+		}
+		// putJob updates the active index, so finish scanning it before writing.
+		for _, job := range changed {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if err := putJob(tx, job); err != nil {
 				return err
 			}
-			changed = append(changed, job)
-			return nil
-		})
+		}
+		return nil
 	})
-	return changed, err
+	if err == errNoOrphanedJobs {
+		return changed, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return changed, nil
 }
 
 func upsertAssignmentReport(tx *bbolt.Tx, report domain.AssignmentReport) (bool, error) {
@@ -1253,6 +1515,14 @@ func upsertAssignmentReport(tx *bbolt.Tx, report domain.AssignmentReport) (bool,
 			(incomingProgress == currentProgress && !report.OccurredAt.After(current.OccurredAt)) {
 			return false, nil
 		}
+	}
+	if report.StdoutTail != "" || report.StderrTail != "" {
+		if err := filterTrimmedAssignmentCopy(tx, &report); err != nil {
+			return false, err
+		}
+	}
+	if err := trackReportTails(tx, key, &report); err != nil {
+		return false, err
 	}
 	encoded, err := json.Marshal(report)
 	if err != nil {
@@ -1286,36 +1556,58 @@ func nodeFromBucket(tx *bbolt.Tx, id string) (domain.Node, error) {
 }
 
 func putJob(tx *bbolt.Tx, job domain.Job) error {
+	if err := trackJobTails(tx, &job); err != nil {
+		return err
+	}
 	encoded, err := json.Marshal(job)
 	if err != nil {
 		return err
 	}
 	records := tx.Bucket(jobsBucket)
+	if job.Status == domain.JobStatusOrphaned || (job.Status == domain.JobStatusFailed && job.StartedAt == nil) {
+		if err := enqueueMail(tx, domain.MailScheduling, fmt.Sprintf("%s/%d/%s", job.ID, job.Attempt, job.Status), "", "", "异常调度 / Scheduling anomaly", job.Reason, time.Now().UTC(), domain.MailEventData{Fields: map[string]string{"job": job.ID, "status": string(job.Status)}}); err != nil {
+			return err
+		}
+	}
 	// The finished index is keyed by completion time, so whatever entry the
 	// stored revision of this job produced has to be located before it is
 	// overwritten. A retried job loses its FinishedAt entirely, which is why
 	// the previous value cannot be derived from the new one.
-	previousFinish, err := storedFinishedAt(records.Get([]byte(job.ID)))
+	previous, err := storedJobIndexFields(records.Get([]byte(job.ID)))
 	if err != nil {
+		return err
+	}
+	if err := updateListingIndexes(tx, previous, job); err != nil {
+		return err
+	}
+	if err := indexFinishedAssignments(tx, job); err != nil {
+		return err
+	}
+	if err := updateJobGroupIndex(tx, job.ID, previous.GroupID, job.GroupID); err != nil {
 		return err
 	}
 	if err := records.Put([]byte(job.ID), encoded); err != nil {
 		return err
 	}
-	return indexJob(tx, job, previousFinish)
+	if err := indexJob(tx, job, previous.FinishedAt); err != nil {
+		return err
+	}
+	return applyLogBudget(tx)
 }
 
-func storedFinishedAt(encoded []byte) (*time.Time, error) {
+type jobIndexFields struct {
+	listingFields
+	FinishedAt *time.Time `json:"finishedAt"`
+	GroupID    string     `json:"groupId"`
+}
+
+func storedJobIndexFields(encoded []byte) (jobIndexFields, error) {
+	var fields jobIndexFields
 	if encoded == nil {
-		return nil, nil
+		return fields, nil
 	}
-	var record struct {
-		FinishedAt *time.Time `json:"finishedAt"`
-	}
-	if err := json.Unmarshal(encoded, &record); err != nil {
-		return nil, err
-	}
-	return record.FinishedAt, nil
+	err := json.Unmarshal(encoded, &fields)
+	return fields, err
 }
 
 // finishedIndexKey orders completions by time. The timestamp is fixed width so
@@ -1366,7 +1658,7 @@ func indexJob(tx *bbolt.Tx, job domain.Job, previousFinish *time.Time) error {
 // jobIndexVersion identifies the shape of the secondary indexes. Raising it
 // rebuilds them on the next open, which is how a database written before an
 // index existed acquires it.
-const jobIndexVersion = "2"
+const jobIndexVersion = "3"
 
 // backfillJobIndexes rebuilds every job index from the job records. The indexes
 // are dropped first so a rebuild cannot leave entries behind from an earlier
@@ -1377,7 +1669,7 @@ func backfillJobIndexes(tx *bbolt.Tx) error {
 	if string(metadata.Get([]byte("job_index_version"))) == jobIndexVersion {
 		return nil
 	}
-	for _, name := range [][]byte{jobsByOwnerBucket, activeJobsBucket, jobsFinishedBucket} {
+	for _, name := range [][]byte{jobsByOwnerBucket, activeJobsBucket, jobsFinishedBucket, jobListingBucket} {
 		if err := tx.DeleteBucket(name); err != nil && !errors.Is(err, bbolt.ErrBucketNotFound) {
 			return err
 		}
@@ -1388,6 +1680,9 @@ func backfillJobIndexes(tx *bbolt.Tx) error {
 	if err := tx.Bucket(jobsBucket).ForEach(func(_, encoded []byte) error {
 		var job domain.Job
 		if err := json.Unmarshal(encoded, &job); err != nil {
+			return err
+		}
+		if err := updateListingIndexes(tx, jobIndexFields{}, job); err != nil {
 			return err
 		}
 		return indexJob(tx, job, nil)
@@ -1406,6 +1701,9 @@ func putNode(tx *bbolt.Tx, node domain.Node) error {
 }
 
 func releaseJobResources(tx *bbolt.Tx, job domain.Job, now time.Time) error {
+	if job.IsInteractive() && (job.Interactive == nil || !job.Interactive.Final) {
+		return scheduler.ErrConflict
+	}
 	if job.Allocation != nil {
 		return releaseAllocationResources(tx, job, now)
 	}
@@ -1482,5 +1780,5 @@ func putAudit(tx *bbolt.Tx, event domain.AuditEvent) error {
 		return err
 	}
 	key := event.OccurredAt.UTC().Format("20060102T150405.000000000Z") + "_" + event.ID
-	return tx.Bucket(auditBucket).Put([]byte(key), encoded)
+	return storeAuditRow(tx, []byte(key), encoded)
 }

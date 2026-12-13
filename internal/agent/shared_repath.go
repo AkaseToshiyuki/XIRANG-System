@@ -5,12 +5,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
+	xirangv1 "github.com/xirang-grid/xirang/gen/xirang/v1"
+	"github.com/xirang-grid/xirang/internal/mountcontrol"
 	"github.com/xirang-grid/xirang/internal/networkhealth"
 )
 
@@ -29,7 +34,14 @@ func verifySharedMountsForWork() error {
 	if err != nil {
 		return err
 	}
-	return checkWorkMounts(fstab, readHostMount)
+	if err := checkWorkMounts(fstab, readSystemMount); err != nil {
+		return err
+	}
+	return checkWorkMounts(fstab, readAgentMount)
+}
+
+func readSystemMount(target string) (hostMount, bool, error) {
+	return readNamespaceMount("/proc/1/mountinfo", target)
 }
 
 func checkWorkMounts(fstab []byte, read func(string) (hostMount, bool, error)) error {
@@ -55,11 +67,12 @@ func checkWorkMounts(fstab []byte, read func(string) (hostMount, bool, error)) e
 
 // A normal unmount is the busy check. Never use lazy/forced unmounts or replace
 // another owner's filesystem. Failed mounts restore the preceding source.
-func switchNFSMount(target, previous, desired string, read func(string) (hostMount, bool, error), run func(string, ...string) error) error {
+func switchNFSMount(target, previous, desired, options string, read func(string) (hostMount, bool, error), run func(string, ...string) error) error {
 	current, present, err := read(target)
 	if err != nil {
 		return err
 	}
+	rollbackOptions := current.restoreNFSOptions()
 	if present && (current.kind != "nfs" && current.kind != "nfs4" || current.source != previous && current.source != desired) {
 		return errors.New("shared path contains an unrelated mount")
 	}
@@ -71,7 +84,7 @@ func switchNFSMount(target, previous, desired string, read func(string) (hostMou
 			return fmt.Errorf("shared path change deferred: %w", err)
 		}
 	}
-	err = run("mount", "-t", "nfs", "-o", "rw,hard,timeo=60,retrans=2", desired, target)
+	err = run("mount", "-t", "nfs", "-o", options, desired, target)
 	if err == nil {
 		current, present, err = read(target)
 		if err == nil && (!present || current.source != desired || current.kind != "nfs" && current.kind != "nfs4") {
@@ -81,7 +94,7 @@ func switchNFSMount(target, previous, desired string, read func(string) (hostMou
 	if err != nil && previous != "" {
 		_, present, readErr := read(target)
 		if readErr == nil && !present {
-			err = errors.Join(err, run("mount", "-t", "nfs", "-o", "rw,hard,timeo=60,retrans=2", previous, target))
+			err = errors.Join(err, run("mount", "-t", "nfs", "-o", rollbackOptions, previous, target))
 		}
 	}
 	return err
@@ -93,7 +106,146 @@ func repathSharedMount(arguments []string) error {
 		return errors.New("invalid shared path selection arguments")
 	}
 	id, host, sourcePath, target, client, iface := arguments[1], arguments[2], arguments[3], arguments[4], arguments[5], arguments[6]
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	if err := probeSharedRoute(context.Background(), host, client, iface); err != nil {
+		return err
+	}
+	desired := nfsSource(host, sourcePath)
+	current, present, err := readHostMount(target)
+	if err != nil {
+		return err
+	}
+	if arguments[0] == "recover-mount" {
+		return restoreMissingNFSMount(id, target, desired, current, present)
+	}
+	fstab, err := os.ReadFile("/etc/fstab")
+	if err != nil {
+		return err
+	}
+	previous, err := recoveryFSTabSource(fstab, id, target, present)
+	if err != nil {
+		return err
+	}
+	if present && previous != current.source || previous != "" && !strings.HasSuffix(previous, ":"+sourcePath) {
+		return errors.New("shared path ownership or source directory changed")
+	}
+	if !present {
+		if err := updateSystemdSharedPathPolicy(id+"-mount", target, true); err != nil {
+			return err
+		}
+		directory, err := openOrCreateSharedDirectory(target)
+		if err != nil {
+			return err
+		}
+		err = requireEmptyMountDirectory(directory)
+		directory.Close()
+		if err != nil {
+			return err
+		}
+	}
+	options := managedNFSOptions(target)
+	if err := switchNFSMount(target, previous, desired, options, readHostMount, runMountCommand); err != nil {
+		return err
+	}
+	if err := putFSTab(id, desired, target, options); err != nil {
+		if previous != "" {
+			err = errors.Join(err, switchNFSMount(target, desired, previous, current.restoreNFSOptions(), readHostMount, runMountCommand))
+		}
+		return err
+	}
+	return nil
+}
+
+// The busy recovery action can register a mount reauthorized by the controller
+// after target removal. It may only add to an empty, protected mountpoint.
+func restoreMissingNFSMount(id, target, desired string, current hostMount, present bool) error {
+	fstab, err := os.ReadFile("/etc/fstab")
+	if err != nil {
+		return err
+	}
+	owned, err := recoveryFSTabSource(fstab, id, target, present)
+	if err != nil {
+		return err
+	}
+	if present {
+		if owned == desired && current.source == desired && (current.kind == "nfs" || current.kind == "nfs4") {
+			return nil
+		}
+		return mountcontrol.ErrRepathDeferred
+	}
+	if owned != "" && owned != desired {
+		return mountcontrol.ErrRepathDeferred
+	}
+	if err := checkMountRecoveryDirectory(target); err != nil {
+		return err
+	}
+	directory, err := openSharedDirectory("/", strings.TrimPrefix(target, "/"))
+	if err != nil {
+		return err
+	}
+	defer directory.Close()
+	if err := requireEmptyMountDirectory(directory); err != nil {
+		return err
+	}
+	options := managedNFSOptions(target)
+	if owned == "" {
+		if err := updateSystemdSharedPathPolicy(id+"-mount", target, true); err != nil {
+			return err
+		}
+		// Persist the authorization before mounting so an interrupted helper
+		// cannot leave an active, unowned mount. A retry uses the same source.
+		if err := putFSTab(id, desired, target, options); err != nil {
+			return err
+		}
+	}
+	// Catch a systemd or external mount arriving after the directory check.
+	if mounted, err := matchingSharedMount(target, desired); err != nil || mounted {
+		return err
+	}
+	return runMountCommand("mount", "-t", "nfs", "-o", options, desired, target)
+}
+
+func recoveryFSTabSource(fstab []byte, id, target string, mounted bool) (string, error) {
+	source, err := ownedFSTabSource(fstab, id, target)
+	if !mounted && errors.Is(err, errMissingManagedFSTab) {
+		if !safeSharedPolicyPath(target) {
+			return "", errors.New("invalid mount recovery path")
+		}
+		return "", nil
+	}
+	return source, err
+}
+
+func checkMountRecoveryDirectory(target string) error {
+	// An account able to rename the placeholder or create entries between
+	// the emptiness check and mount could have its files covered.
+	for p := target; ; p = filepath.Dir(p) {
+		info, err := os.Lstat(p)
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() || info.Sys().(*syscall.Stat_t).Uid != 0 || info.Mode().Perm()&0022 != 0 {
+			return fmt.Errorf("unsafe mount recovery directory %s", p)
+		}
+		if p == "/" {
+			break
+		}
+	}
+	return nil
+}
+
+func requireEmptyMountDirectory(directory *os.File) error {
+	_, err := directory.Readdirnames(1)
+	if errors.Is(err, io.EOF) {
+		return nil
+	}
+	if err == nil {
+		return fmt.Errorf("refusing to cover files in shared mount directory %s", directory.Name())
+	}
+	return err
+}
+
+func probeSharedRoute(ctx context.Context, host, client, iface string) error {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	ipTool, err := fixedMountTool("ip")
 	if err != nil {
@@ -119,43 +271,92 @@ func repathSharedMount(arguments []string) error {
 		return fmt.Errorf("selected shared path unavailable: %w", err)
 	}
 	connection.Close()
-	desired := nfsSource(host, sourcePath)
-	current, present, err := readHostMount(target)
+	return nil
+}
+
+// A running workload permits inspection and adding an absent mount. An existing
+// endpoint is never replaced. The helper independently checks the host state.
+func confirmBusySharedPath(ctx context.Context, op *xirangv1.SharedMountOperation, args []string, run mountExecution) error {
+	fstab, err := os.ReadFile("/etc/fstab")
 	if err != nil {
 		return err
 	}
-	var previous string
+	desired := nfsSource(op.SourceHost, op.SourcePath)
+	host, present, err := readSystemMount(op.MountPath)
+	if err != nil {
+		return err
+	}
+	owned, err := recoveryFSTabSource(fstab, op.SpaceId, op.MountPath, present)
+	if err != nil {
+		return err
+	}
 	if present {
-		fstab, err := os.ReadFile("/etc/fstab")
+		if err := checkBusyNFSMount(host, owned, desired, op); err != nil {
+			return err
+		}
+	} else {
+		if owned != "" && owned != desired {
+			return mountcontrol.ErrRepathDeferred
+		}
+		if err := checkMountRecoveryDirectory(op.MountPath); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return mountcontrol.ErrRepathDeferred
+			}
+			return err
+		}
+		visible, ok, err := readAgentMount(op.MountPath)
 		if err != nil {
 			return err
 		}
-		previous, err = ownedFSTabSource(fstab, id, target)
-		if err != nil {
+		// A systemd sandbox can expose the local placeholder as a bind
+		// until the host mount propagates.
+		if ok {
+			if visible.kind == "nfs" || visible.kind == "nfs4" {
+				return mountcontrol.ErrRepathDeferred
+			}
+			hostDir, err := os.Lstat("/proc/1/root" + op.MountPath)
+			if err != nil {
+				return err
+			}
+			agentDir, err := os.Lstat(op.MountPath)
+			if err != nil {
+				return err
+			}
+			if !hostDir.IsDir() || !os.SameFile(hostDir, agentDir) {
+				return mountcontrol.ErrRepathDeferred
+			}
+		}
+		args[0] = "recover-mount"
+		if err := run(ctx, op, args); err != nil {
 			return err
 		}
-		if previous != current.source || !strings.HasSuffix(previous, ":"+sourcePath) {
-			return errors.New("shared path ownership or source directory changed")
+		owned = desired // The host helper checked or registered the same source.
+		host, present, err = readSystemMount(op.MountPath)
+		if err != nil || !present {
+			return errors.Join(err, mountcontrol.ErrRepathDeferred)
+		}
+		if err := checkBusyNFSMount(host, owned, desired, op); err != nil {
+			return err
 		}
 	}
-	if !present {
-		if err := updateSystemdSharedPathPolicy(id+"-mount", target, true); err != nil {
-			return err
-		}
-		directory, err := openOrCreateSharedDirectory(target)
-		if err != nil {
-			return err
-		}
-		directory.Close()
+	visible, ok, err := readAgentMount(op.MountPath)
+	if err != nil || !ok {
+		return errors.Join(err, mountcontrol.ErrRepathDeferred)
 	}
-	if err := switchNFSMount(target, previous, desired, readHostMount, runMountCommand); err != nil {
+	if err := checkBusyNFSMount(visible, owned, desired, op); err != nil {
 		return err
 	}
-	if err := putFSTab(id, desired, target); err != nil {
-		if previous != "" {
-			err = errors.Join(err, switchNFSMount(target, desired, previous, readHostMount, runMountCommand))
-		}
-		return err
+	return probeSharedRoute(ctx, op.SourceHost, op.ClientAddress, op.ClientInterface)
+}
+
+func checkBusyNFSMount(mount hostMount, owned, desired string, op *xirangv1.SharedMountOperation) error {
+	if mount.kind != "nfs" && mount.kind != "nfs4" || mount.source != owned || !strings.HasSuffix(owned, ":"+op.SourcePath) {
+		return errors.New("shared path ownership or source directory changed")
+	}
+	opts := "," + mount.options + ","
+	if owned != desired || !strings.Contains(opts, ",addr="+op.SourceHost+",") ||
+		!strings.Contains(opts, ",clientaddr="+op.ClientAddress+",") {
+		return mountcontrol.ErrRepathDeferred
 	}
 	return nil
 }

@@ -1,10 +1,12 @@
+import { pollWhileVisible } from "../lib/telemetry-polling";
+import { nodeDisplayName } from "../lib/node-name";
 import { FormEvent, useEffect, useState } from "react";
 import { ApiRequestError, addSystemNote, getBMCAction, getNodeHealth, getNodes, getSystemEvents, requestBMCAction } from "../api/client";
 import type { BMCAction, ClusterNode, NodeHealthSnapshot, SystemEvent } from "../api/contracts";
 import { usePreferences } from "../app/preferences";
 
 export function HealthPage({ token }: { token: string }) {
-  const { t, refreshSeconds } = usePreferences();
+  const { t, polling } = usePreferences();
   const [nodes, setNodes] = useState<ClusterNode[]>([]);
   const [nodeID, setNodeID] = useState("");
   const [snapshot, setSnapshot] = useState<NodeHealthSnapshot | null>(null);
@@ -19,7 +21,15 @@ export function HealthPage({ token }: { token: string }) {
   const [reload, setReload] = useState(0);
   const kinds = ["error", "corrected", "recovery", "repair", "info"];
   const kindLabel = (value: string) => value === "error" ? t("错误", "Error") : value === "corrected" ? t("硬件已纠正", "Hardware corrected") : value === "recovery" ? t("恢复观测", "Recovery observed") : value === "repair" ? t("人工修复记录", "Operator repair record") : t("信息", "Information");
-  const sourceStatus = (value: string) => value === "available" ? t("可用", "Available") : value === "partial" ? t("警告", "Warning") : value === "disabled" ? t("已禁用", "Disabled") : t("不可用", "Unavailable");
+  function sourceStatus(value: string) {
+    switch (value) {
+      case "available": return t("可用", "Available");
+      case "partial": return t("警告", "Warning");
+      case "disabled": return t("已禁用", "Disabled");
+      case "not_applicable": return t("不适用", "Not applicable");
+      default: return t("不可用", "Unavailable");
+    }
+  }
   const pendingAction = action?.status === "queued" && Date.now() - Date.parse(action.createdAt) < 60000;
   const stale = !snapshot || Date.now() - Date.parse(snapshot.receivedAt) > 120000;
 
@@ -33,24 +43,17 @@ export function HealthPage({ token }: { token: string }) {
 
   useEffect(() => {
     if (!nodeID) return;
-    const controller = new AbortController();
-    let loading = false;
-    async function load() {
-      if (loading) return;
-      loading = true;
+    async function load(signal: AbortSignal) {
       try {
         const [health, entries] = await Promise.all([
-          getNodeHealth(nodeID, token, controller.signal).catch((cause) => { if (cause instanceof ApiRequestError && cause.status === 404) return null; throw cause; }),
-          getSystemEvents(nodeID, kind, token, controller.signal),
+          getNodeHealth(nodeID, token, signal).catch((cause) => { if (cause instanceof ApiRequestError && cause.status === 404) return null; throw cause; }),
+          getSystemEvents(nodeID, kind, token, signal),
         ]);
-        if (!controller.signal.aborted) { setSnapshot(health); setEvents(entries); setError(""); }
-      } catch (cause) { if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : t("无法读取系统健康状态", "Unable to load system health")); }
-      finally { loading = false; }
+        if (!signal.aborted) { setSnapshot(health); setEvents(entries); setError(""); }
+      } catch (cause) { if (!signal.aborted) setError(cause instanceof Error ? cause.message : t("无法读取系统健康状态", "Unable to load system health")); return false; }
     }
-    void load();
-    const timer = window.setInterval(() => void load(), refreshSeconds * 1000);
-    return () => { controller.abort(); window.clearInterval(timer); };
-  }, [nodeID, kind, token, refreshSeconds, reload]);
+    return pollWhileVisible(load, polling);
+  }, [nodeID, kind, token, polling, reload]);
 
   useEffect(() => {
     if (!action || action.status !== "queued") return;
@@ -80,7 +83,7 @@ export function HealthPage({ token }: { token: string }) {
 
   return <section>
     <header className="page-header"><div><span className="eyebrow">{t("管理员", "Administrator")}</span><h1>{t("系统健康", "System health")}</h1><p>{t("查看主机错误、纠错与恢复事件，以及 BMC 传感器和维护记录。", "Inspect host errors, corrections and recovery events, BMC sensors, and maintenance records.")}</p></div></header>
-    <div className="health-toolbar"><label className="job-field"><span>{t("节点", "Node")}</span><select aria-label={t("健康监测节点", "Health monitoring node")} value={nodeID} disabled={saving || pendingAction} onChange={(event) => setNodeID(event.target.value)}>{nodes.map((node) => <option value={node.id} key={node.id}>{node.name || node.id}</option>)}</select></label><button className="text-button" type="button" onClick={() => setReload((value) => value + 1)}>{t("刷新视图", "Refresh view")}</button></div>
+    <div className="health-toolbar"><label className="job-field"><span>{t("节点", "Node")}</span><select aria-label={t("健康监测节点", "Health monitoring node")} value={nodeID} disabled={saving || pendingAction} onChange={(event) => setNodeID(event.target.value)}>{nodes.map((node) => <option value={node.id} key={node.id}>{nodeDisplayName(node)}</option>)}</select></label><button className="text-button" type="button" onClick={() => setReload((value) => value + 1)}>{t("刷新视图", "Refresh view")}</button></div>
     {error && <p className="form-error" role="alert">{error}</p>}{notice && <p className="form-notice" role="status">{notice}</p>}
     {!nodeID ? <p className="branding-help">{t("暂无已接入节点。", "No enrolled nodes.")}</p> : <>
       <section className="panel health-panel"><div className="panel-heading"><h2>{t("采集状态", "Collection status")}</h2><span>{snapshot ? (stale ? t("观测已过期", "Observation stale") : t("最近观测", "Recent observation")) : t("等待 Agent 上报", "Waiting for Agent report")}</span></div>
@@ -105,10 +108,21 @@ export function HealthPage({ token }: { token: string }) {
 }
 
 function sourceDetail(source: NodeHealthSnapshot["sources"][number], t: (zh: string, en: string) => string): string {
-  if (source.name === "event-outbox") {
-    const counts = source.message?.match(/pending=(\d+); evicted unacknowledged records=(\d+); journal coverage warnings=(\d+)/);
-    if (counts) return t(`待发送 ${counts[1]} · 已淘汰 ${counts[2]} · 采集警告 ${counts[3]}`, `Pending ${counts[1]} · Evicted ${counts[2]} · Collection warnings ${counts[3]}`);
+  if (source.name === "ipmi-sel" && source.status === "available" && source.message?.startsWith("Reading retained SEL history")) {
+    return t("正在补采 BMC 历史事件", "Reading retained BMC events");
   }
-  if (source.status === "available" || source.status === "disabled") return "";
-  return source.message?.split(/[;\n]/)[0] ?? "";
+  if (source.name === "event-outbox") {
+    const counts = source.message?.match(/pending=(\d+); evicted unacknowledged records=(\d+); journal coverage warnings=(\d+)(?:; SEL coverage warnings=(\d+))?/);
+    if (counts) {
+      const parts = [
+        t(`待发送 ${counts[1]}`, `Pending ${counts[1]}`),
+        t(`累计淘汰 ${counts[2]}`, `Total evicted ${counts[2]}`),
+        t(`历史 journal 覆盖警告 ${counts[3]}`, `Historical journal coverage warnings ${counts[3]}`),
+      ];
+      if (counts[4] !== undefined) parts.push(t(`历史 SEL 覆盖警告 ${counts[4]}`, `Historical SEL coverage warnings ${counts[4]}`));
+      return parts.join(" · ");
+    }
+  }
+  if (source.status === "available" || source.status === "disabled" || source.status === "not_applicable") return "";
+  return source.message ?? "";
 }

@@ -5,6 +5,7 @@ package networkhealth
 import (
 	"context"
 	"math"
+	"time"
 
 	"github.com/xirang-grid/xirang/internal/domain"
 )
@@ -17,6 +18,7 @@ type TelemetryReader interface {
 // Enrich returns a copy of snapshot with live source-interface rate and health
 // fields derived from the newest two observations.
 func Enrich(ctx context.Context, snapshot domain.TopologySnapshot, telemetry TelemetryReader) domain.TopologySnapshot {
+	now := time.Now()
 	snapshot.Edges = append([]domain.TopologyEdge(nil), snapshot.Edges...)
 	overlays := map[string]map[string]interfaceHealthOverlay{}
 	capacities := map[string]map[string]int64{}
@@ -40,7 +42,7 @@ func Enrich(ctx context.Context, snapshot domain.TopologySnapshot, telemetry Tel
 			continue
 		}
 		seconds := observations[0].ObservedAt.Sub(observations[1].ObservedAt).Seconds()
-		if seconds <= 0 {
+		if seconds <= 0 || !FreshObservation(observations[1].ObservedAt, now) || !FreshObservation(observations[0].ObservedAt, now) {
 			continue
 		}
 		interfaceOverlays := map[string]interfaceHealthOverlay{}
@@ -51,6 +53,7 @@ func Enrich(ctx context.Context, snapshot domain.TopologySnapshot, telemetry Tel
 			}
 			overlay, valid := calculateInterfaceHealth(current, previous, seconds)
 			if valid {
+				overlay.observedAt = observations[0].ObservedAt
 				interfaceOverlays[name] = overlay
 			}
 		}
@@ -58,15 +61,21 @@ func Enrich(ctx context.Context, snapshot domain.TopologySnapshot, telemetry Tel
 	}
 	for index := range snapshot.Edges {
 		overlay := overlays[snapshot.Edges[index].SourceID][snapshot.Edges[index].SourceInterface]
+		if !overlay.observedAt.IsZero() {
+			snapshot.Edges[index].CounterObservedAt = &overlay.observedAt
+		} else {
+			snapshot.Edges[index].CounterObservedAt = nil
+		}
 		snapshot.Edges[index].ObservedBits = overlay.bitsPerSecond
 		snapshot.Edges[index].ObservedPacketsPerSecond = overlay.packetsPerSecond
 		snapshot.Edges[index].DroppedPacketsPerSecond = overlay.droppedPerSecond
 		snapshot.Edges[index].ErrorPacketsPerSecond = overlay.errorsPerSecond
 		snapshot.Edges[index].DropRatio = overlay.dropRatio
-		if overlay.health != "" {
-			snapshot.Edges[index].Health = overlay.health
-		}
+		// Interface-wide drops are not evidence that this particular probe failed.
+		// Preserve both successful and failed probe results; keep counter metrics
+		// above available for interface quality diagnostics.
 		if snapshot.Edges[index].Type != "probe" {
+			snapshot.Edges[index].Health = overlay.health
 			snapshot.Edges[index].CapacityBits = capacities[snapshot.Edges[index].SourceID][snapshot.Edges[index].SourceInterface]
 		}
 	}
@@ -74,7 +83,13 @@ func Enrich(ctx context.Context, snapshot domain.TopologySnapshot, telemetry Tel
 	return snapshot
 }
 
+// FreshObservation bounds the evidence used by interface rates and alerts.
+func FreshObservation(at, now time.Time) bool {
+	return !at.IsZero() && !at.Before(now.Add(-ProbeMaxAge)) && !at.After(now.Add(5*time.Second))
+}
+
 type interfaceHealthOverlay struct {
+	observedAt       time.Time
 	bitsPerSecond    int64
 	packetsPerSecond float64
 	droppedPerSecond float64

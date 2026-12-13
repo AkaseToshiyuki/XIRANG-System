@@ -42,8 +42,10 @@ type NUMANode struct {
 type Node struct {
 	ID                           string                      `json:"id"`
 	Name                         string                      `json:"name"`
+	DisplayName                  string                      `json:"displayName,omitempty"`
 	Status                       NodeStatus                  `json:"status"`
 	DesiredStatus                NodeStatus                  `json:"desiredStatus,omitempty"`
+	MaintenanceDrainRevision     uint64                      `json:"maintenanceDrainRevision,omitempty"`
 	PendingModeCommandID         string                      `json:"pendingModeCommandId,omitempty"`
 	PendingManagementCommandID   string                      `json:"pendingManagementCommandId,omitempty"`
 	DesiredManagementPanel       *bool                       `json:"desiredManagementPanel,omitempty"`
@@ -56,6 +58,8 @@ type Node struct {
 	Architecture                 string                      `json:"architecture"`
 	Distribution                 string                      `json:"distribution,omitempty"`
 	KernelVersion                string                      `json:"kernelVersion,omitempty"`
+	CPUPlacement                 *CPUPlacement               `json:"cpuPlacement,omitempty"`
+	InteractiveResources         *InteractiveInventory       `json:"interactiveResources,omitempty"`
 	RuntimeFacts                 map[string]string           `json:"runtimeFacts,omitempty"`
 	AgentVersion                 string                      `json:"agentVersion,omitempty"`
 	Capabilities                 []string                    `json:"capabilities,omitempty"`

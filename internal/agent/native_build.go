@@ -63,6 +63,19 @@ func (manager *NativeBuildManager) runningCount() int {
 	return len(manager.running)
 }
 
+// Cancel native builds even if their submitting controller has restarted.
+func (manager *NativeBuildManager) cancelForMaintenance() bool {
+	if manager == nil {
+		return false
+	}
+	manager.mu.Lock()
+	defer manager.mu.Unlock()
+	for _, cancel := range manager.cancel {
+		cancel()
+	}
+	return len(manager.running) > 0
+}
+
 func OpenNativeBuildManager(config NativeBuildConfig) (*NativeBuildManager, error) {
 	if !config.Enabled {
 		return nil, nil

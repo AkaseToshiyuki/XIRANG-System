@@ -31,6 +31,46 @@ func NewProbeTargetProvider(nodes ProbeNodeLister, inventories ProbeInventoryRea
 }
 
 func (provider *ProbeTargetProvider) NetworkProbeTargets(ctx context.Context, excludeNodeID string) ([]*xirangv1.NetworkProbeTarget, error) {
+	targets, err := provider.collectProbeTargets(ctx, excludeNodeID)
+	if err != nil {
+		return nil, err
+	}
+	if len(targets) > maxProbeTargets {
+		return nil, errors.New("network probe target set exceeds 4096 addresses")
+	}
+	return targets, nil
+}
+
+// NetworkProbeTargetsBatch reads the fleet once per refresh. Each recipient
+// receives its own filtered slice of immutable targets. The next refresh
+// reloads membership and interfaces after inventory or certificate changes.
+func (provider *ProbeTargetProvider) NetworkProbeTargetsBatch(ctx context.Context, recipients []string) (map[string][]*xirangv1.NetworkProbeTarget, error) {
+	all, err := provider.collectProbeTargets(ctx, "")
+	if err != nil {
+		return nil, err
+	}
+	counts := make(map[string]int)
+	for _, t := range all {
+		counts[t.NodeId]++
+	}
+	batch := make(map[string][]*xirangv1.NetworkProbeTarget, len(recipients))
+	for _, id := range recipients {
+		n := len(all) - counts[id]
+		if n > maxProbeTargets {
+			continue
+		}
+		targets := make([]*xirangv1.NetworkProbeTarget, 0, n)
+		for _, t := range all {
+			if t.NodeId != id {
+				targets = append(targets, t)
+			}
+		}
+		batch[id] = targets
+	}
+	return batch, nil
+}
+
+func (provider *ProbeTargetProvider) collectProbeTargets(ctx context.Context, excludeNodeID string) ([]*xirangv1.NetworkProbeTarget, error) {
 	nodes, err := provider.nodes.ListNodes(ctx)
 	if err != nil {
 		return nil, err
@@ -59,7 +99,7 @@ func (provider *ProbeTargetProvider) NetworkProbeTargets(ctx context.Context, ex
 					NodeId: node.ID, InterfaceName: networkInterface.Name, Address: parsed.String(),
 					SpeedBitsPerSecond: networkInterface.SpeedBitsPerSecond,
 				})
-				if len(targets) > maxProbeTargets {
+				if excludeNodeID != "" && len(targets) > maxProbeTargets {
 					return nil, errors.New("network probe target set exceeds 4096 addresses")
 				}
 			}

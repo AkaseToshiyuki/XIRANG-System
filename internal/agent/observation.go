@@ -5,11 +5,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/xirang-grid/xirang/internal/domain"
 )
 
 type ResourceObservation struct {
@@ -20,6 +23,7 @@ type ResourceObservation struct {
 	InterfaceCounters        []NetworkInterfaceCounters `json:"interfaceCounters"`
 	CPUTemperatureC          float64                    `json:"cpuTemperatureC,omitempty"`
 	CPUTemperatureAvailable  bool                       `json:"cpuTemperatureAvailable"`
+	CPUSensorTemperatures    map[string]float64         `json:"cpuSensorTemperatures,omitempty"`
 	CPUTemperatureSource     string                     `json:"cpuTemperatureSource,omitempty"`
 	CPUTemperatureConfidence string                     `json:"cpuTemperatureConfidence,omitempty"`
 	GPUTemperatureC          float64                    `json:"gpuTemperatureC,omitempty"`
@@ -109,12 +113,21 @@ func (sampler *ResourceSampler) Sample() (ResourceObservation, error) {
 	if err != nil {
 		return ResourceObservation{}, err
 	}
-	cpuTemperature, gpuTemperature, gpuUtilization, gpuUtilizationAvailable, gpuTemperatureAvailable, accelerators := collectHardwareMetrics(sampler.hwmonRoot, sampler.drmRoot)
-	cpuReading := CPUTemperatureReading{Celsius: cpuTemperature, Source: "hwmon/thermal-zone", Confidence: "high"}
-	if cpuTemperature == 0 {
+	cpuReading, gpuTemperature, gpuUtilization, gpuUtilizationAvailable, gpuTemperatureAvailable, accelerators := collectHardwareMetrics(sampler.hwmonRoot, sampler.drmRoot)
+	if cpuReading.Celsius == 0 {
 		for _, provider := range sampler.temperatureProviders {
 			reading, providerErr := provider.ReadCPUTemperature(context.Background())
 			if providerErr == nil && validTemperature(reading.Celsius) {
+				// Preserve Tctl even when another provider supplies a physical value.
+				for id, c := range cpuReading.Sensors {
+					if domain.IsCPUControlSensor(id) && len(reading.Sensors) < 512 {
+						reading.Sensors = maps.Clone(reading.Sensors)
+						if reading.Sensors == nil {
+							reading.Sensors = map[string]float64{}
+						}
+						reading.Sensors[id] = c
+					}
+				}
 				cpuReading = reading
 				break
 			}
@@ -125,7 +138,8 @@ func (sampler *ResourceSampler) Sample() (ResourceObservation, error) {
 		ReceivedBytes: received, TransmittedBytes: transmitted,
 		InterfaceCounters: interfaces,
 		CPUTemperatureC:   cpuReading.Celsius, CPUTemperatureAvailable: validTemperature(cpuReading.Celsius),
-		CPUTemperatureSource: cpuReading.Source, CPUTemperatureConfidence: cpuReading.Confidence,
+		CPUSensorTemperatures: cpuReading.Sensors,
+		CPUTemperatureSource:  cpuReading.Source, CPUTemperatureConfidence: cpuReading.Confidence,
 		GPUTemperatureC: gpuTemperature,
 		GPUUtilization:  gpuUtilization, GPUUtilizationAvailable: gpuUtilizationAvailable,
 		GPUTemperatureAvailable: gpuTemperatureAvailable, Accelerators: accelerators,

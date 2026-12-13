@@ -1,13 +1,5 @@
-# Native release packaging
+# Native packages
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-XIRANG releases are native Linux archives, not images. Run:
-
-```bash
-make package-native VERSION=1.0.1
-```
-
-The resulting `dist/xirang-<version>-linux-<arch>.tar.gz` archives contain static
-control-plane, Agent, CLI, and MPI-adapter binaries, Web assets, service definitions,
-examples, and public bilingual manuals. Internal engineering archives are excluded.
+Run `make web-install` and `make package-native VERSION=1.7.0` at the repository root. Choose the AMD64 or ARM64 Linux archive in `dist`. It contains services, CLI tools, MPI adapters, the console, manuals and third-party licenses. A local build produces checksums without the publisher’s signature. Stage it using a trusted digest. See [installation and upgrades](../../docs/user/LIFECYCLE.md).

@@ -1,17 +1,20 @@
 package server
 
 import (
+	"bytes"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/xirang-grid/xirang/internal/domain"
 	"github.com/xirang-grid/xirang/internal/enrollment"
 	"github.com/xirang-grid/xirang/internal/identity"
+	"github.com/xirang-grid/xirang/internal/webupdate"
 )
 
-func registerWebRoutes(mux *http.ServeMux, root string) {
+func registerWebRoutes(mux *http.ServeMux, root string, updates *webupdate.Service) {
 	root = filepath.Clean(root)
 	index := filepath.Join(root, "index.html")
 	mux.HandleFunc("GET /", func(writer http.ResponseWriter, request *http.Request) {
@@ -20,12 +23,34 @@ func registerWebRoutes(mux *http.ServeMux, root string) {
 			return
 		}
 		relative := strings.TrimPrefix(filepath.Clean("/"+request.URL.Path), "/")
+		if updates != nil {
+			data, name, releaseID := updates.Content(relative)
+			if data != nil {
+				writer.Header().Set("Cache-Control", "no-store")
+				if strings.HasPrefix(name, "assets/") {
+					writer.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+				}
+				if name == "index.html" {
+					writer.Header().Set("X-Xirang-Web-Release", releaseID)
+				}
+				http.ServeContent(writer, request, filepath.Base(name), time.Time{}, bytes.NewReader(data))
+				return
+			}
+			if releaseID != webupdate.Installed && strings.HasPrefix(relative, "brand/") {
+				http.NotFound(writer, request)
+				return
+			}
+		}
 		candidate := filepath.Join(root, relative)
 		if relative == "" {
 			candidate = index
 		}
 		info, err := os.Stat(candidate)
 		if err != nil || info.IsDir() {
+			if updates != nil && strings.HasPrefix(relative, "assets/") {
+				http.NotFound(writer, request)
+				return
+			}
 			candidate = index
 			if _, indexErr := os.Stat(candidate); indexErr != nil {
 				http.NotFound(writer, request)
@@ -33,6 +58,9 @@ func registerWebRoutes(mux *http.ServeMux, root string) {
 			}
 		}
 		writer.Header().Set("Cache-Control", "no-store")
+		if updates != nil && candidate == index {
+			writer.Header().Set("X-Xirang-Web-Release", webupdate.Installed)
+		}
 		if strings.Contains(candidate, string(filepath.Separator)+"assets"+string(filepath.Separator)) {
 			writer.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 		}

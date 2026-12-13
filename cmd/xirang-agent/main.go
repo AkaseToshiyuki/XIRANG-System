@@ -18,6 +18,7 @@ import (
 
 	"github.com/xirang-grid/xirang/internal/agent"
 	buildmanager "github.com/xirang-grid/xirang/internal/build"
+	"github.com/xirang-grid/xirang/internal/nativeupdate"
 	"github.com/xirang-grid/xirang/pkg/version"
 )
 
@@ -32,6 +33,11 @@ func main() {
 		if err := buildmanager.RunExecutorLauncher(os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(126)
+		}
+	case "__owner-file":
+		if err := agent.RunOwnerFile(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
 		}
 	case "__xirang-exec":
 		if err := agent.RunExecutorLauncher(os.Args[2:]); err != nil {
@@ -59,6 +65,26 @@ func main() {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
+	case "prepare-state-archive":
+		flags := flag.NewFlagSet(command, flag.ExitOnError)
+		space := flags.String("space", "", "native source shared space ID")
+		generation := flags.String("generation", "", "native owner volume generation")
+		_ = flags.Parse(os.Args[2:])
+		if err := agent.PrepareStateArchive(*space, *generation); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+	case "sync-compute-accounts":
+		flags := flag.NewFlagSet(command, flag.ExitOnError)
+		dir := flags.String("state-dir", "/var/lib/xirang-agent", "enrolled Agent state directory")
+		storageOnly := flags.Bool("storage-only", false, "provision shared-volume ownership and quotas on a storage source without terminal logins")
+		_ = flags.Parse(os.Args[2:])
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+		defer stop()
+		if err := agent.SyncComputeAccounts(ctx, *dir, *storageOnly); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 	case "run":
 		runAgent(os.Args[2:])
 	case "enroll":
@@ -82,10 +108,32 @@ func main() {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
+	case "file-ssh":
+		// OpenSSH invokes this fixed command for a restricted controller key.
+		if len(os.Args) == 3 && os.Args[2] == "--check" {
+			return
+		}
+		if err := serveFileSSH(os.Getenv("SSH_ORIGINAL_COMMAND")); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 	case "mount-check":
+		flags := flag.NewFlagSet(command, flag.ExitOnError)
+		export := flags.Bool("export", false, "also require host NFS server tools for a shared storage source")
+		_ = flags.Parse(os.Args[2:])
+		if flags.NArg() != 0 {
+			flags.Usage()
+			os.Exit(2)
+		}
 		if err := agent.CheckSharedMountControl(); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
+		}
+		if *export {
+			if err := agent.CheckSharedExportTools(); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
 		}
 		fmt.Println("Shared mount preflight passed")
 	case "__xirang-shared-mount":
@@ -93,11 +141,31 @@ func main() {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
+	case "native-verify":
+		if len(os.Args) != 4 {
+			os.Exit(2)
+		}
+		key, keyErr := nativeupdate.ReleaseKey()
+		sums, sumErr := os.ReadFile(os.Args[2])
+		sig, sigErr := os.ReadFile(os.Args[3])
+		if keyErr != nil || sumErr != nil || sigErr != nil || !ed25519.Verify(key, sums, sig) {
+			fmt.Fprintln(os.Stderr, "Invalid native release signature")
+			os.Exit(1)
+		}
+	case "native-info":
+		if err := json.NewEncoder(os.Stdout).Encode(version.Current()); err != nil {
+			os.Exit(1)
+		}
+	case "native-poll":
+		if err := agent.PollNativeUpdate(context.Background()); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 	case "version", "--version":
 		info := version.Current()
 		fmt.Printf("%s agent %s (%s/%s)\n", version.Name, version.Version, info.OS, info.Architecture)
 	default:
-		fmt.Fprintln(os.Stderr, "usage: xirang-agent <run|enroll|rotate-certificate|inventory|resources|topology|ebpf-probe|executor-probe|flows|mount-helper|version>")
+		fmt.Fprintln(os.Stderr, "usage: xirang-agent <run|enroll|rotate-certificate|inventory|resources|topology|ebpf-probe|executor-probe|flows|mount-helper|native-info|native-poll|native-verify|version>")
 		if command != "help" && command != "--help" {
 			os.Exit(2)
 		}
@@ -336,6 +404,8 @@ func runAgent(arguments []string) {
 	buildGroup := flags.String("build-group", "", "native build group (defaults to the build user's primary group)")
 	buildMaxConcurrent := flags.Int("build-max-concurrent", 1, "maximum concurrent native builds on this Agent (currently fixed at 1)")
 	terminalUser := flags.String("terminal-user", "", "dedicated non-root identity for administrator terminal sessions (empty disables terminals)")
+	autoInteractive := flags.Bool("auto-compute-terminal", false, "enable compute terminals when node account preparation is complete")
+	managedInteractive := flags.Bool("managed-interactive", false, "enable preflight-verified persistent interactive allocations")
 	sharedMountControl := flags.Bool("shared-mount-control", false, "allow bounded shared mount/export operations over the Agent mTLS stream (requires root and systemd)")
 	var buildToolchains repeatedFlag
 	flags.Var(&buildToolchains, "build-toolchain", "toolchain advertised by the native build worker; repeat as needed")
@@ -388,6 +458,8 @@ func runAgent(arguments []string) {
 			User: *buildUser, Group: *buildGroup, Toolchains: buildToolchains, MaxConcurrent: *buildMaxConcurrent,
 		},
 		TerminalUser:       *terminalUser,
+		ManagedInteractive: *managedInteractive,
+		AutoInteractive:    *autoInteractive,
 		SharedMountControl: *sharedMountControl,
 		ArtifactTrustKeys:  trustKeys,
 	}); err != nil {

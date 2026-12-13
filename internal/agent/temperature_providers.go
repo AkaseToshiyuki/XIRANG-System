@@ -18,9 +18,25 @@ import (
 )
 
 type CPUTemperatureReading struct {
+	Sensors    map[string]float64
 	Celsius    float64
 	Source     string
 	Confidence string
+}
+
+// Keep the overview maximum and a bounded set of individually identifiable sensors.
+func (r *CPUTemperatureReading) addSensor(id string, celsius float64) {
+	if !validTemperature(celsius) {
+		return
+	}
+	r.Celsius = max(r.Celsius, celsius)
+	if id == "" || len(id) > 128 || strings.ContainsAny(id, "\r\n\x00") || len(r.Sensors) >= 512 {
+		return
+	}
+	if r.Sensors == nil {
+		r.Sensors = make(map[string]float64)
+	}
+	r.Sensors[id] = celsius
 }
 
 type CPUTemperatureProvider interface {
@@ -43,15 +59,15 @@ func (provider IPMITemperatureProvider) ReadCPUTemperature(ctx context.Context) 
 	if err != nil {
 		return CPUTemperatureReading{}, fmt.Errorf("IPMI temperature query: %w", err)
 	}
-	value := parseIPMICPUTemperature(string(output))
-	if value == 0 {
+	reading := parseIPMICPUTemperature(string(output))
+	if reading.Celsius == 0 {
 		return CPUTemperatureReading{}, errors.New("IPMI returned no CPU temperature sensor")
 	}
-	return CPUTemperatureReading{Celsius: value, Source: "ipmi", Confidence: "medium"}, nil
+	return reading, nil
 }
 
-func parseIPMICPUTemperature(output string) float64 {
-	maximum := float64(0)
+func parseIPMICPUTemperature(output string) CPUTemperatureReading {
+	result := CPUTemperatureReading{Source: "ipmi", Confidence: "medium"}
 	for _, line := range strings.Split(output, "\n") {
 		fields := strings.Split(line, "|")
 		if len(fields) < 2 {
@@ -72,11 +88,15 @@ func parseIPMICPUTemperature(output string) float64 {
 			continue
 		}
 		value, err := strconv.ParseFloat(valueFields[0], 64)
-		if err == nil && validTemperature(value) && value > maximum {
-			maximum = value
+		if err == nil {
+			id := strings.TrimSpace(fields[0])
+			if len(fields) >= 5 {
+				id += " " + strings.TrimSpace(fields[1]) + "/" + strings.TrimSpace(fields[3])
+			}
+			result.addSensor("ipmi/"+id, value)
 		}
 	}
-	return maximum
+	return result
 }
 
 type RedfishTemperatureProvider struct {
@@ -89,6 +109,7 @@ type RedfishTemperatureProvider struct {
 type redfishThermalResponse struct {
 	Temperatures []struct {
 		Name            string  `json:"Name"`
+		MemberID        string  `json:"MemberId"`
 		PhysicalContext string  `json:"PhysicalContext"`
 		ReadingCelsius  float64 `json:"ReadingCelsius"`
 		Status          struct {
@@ -128,20 +149,21 @@ func (provider RedfishTemperatureProvider) ReadCPUTemperature(ctx context.Contex
 	if err := decoder.Decode(&payload); err != nil {
 		return CPUTemperatureReading{}, fmt.Errorf("decode Redfish thermal response: %w", err)
 	}
-	maximum := float64(0)
+	result := CPUTemperatureReading{Source: "redfish", Confidence: "medium"}
 	for _, sensor := range payload.Temperatures {
 		contextName := strings.ToLower(strings.TrimSpace(sensor.PhysicalContext + " " + sensor.Name))
 		if !cpuSensorLabel(contextName) || strings.EqualFold(sensor.Status.State, "Absent") {
 			continue
 		}
-		if validTemperature(sensor.ReadingCelsius) && sensor.ReadingCelsius > maximum {
-			maximum = sensor.ReadingCelsius
+		id := strings.TrimSpace(sensor.MemberID + " " + sensor.Name)
+		if id != "" {
+			result.addSensor("redfish/"+id, sensor.ReadingCelsius)
 		}
 	}
-	if maximum == 0 {
+	if result.Celsius == 0 {
 		return CPUTemperatureReading{}, errors.New("the Redfish service returned no available CPU temperature sensor")
 	}
-	return CPUTemperatureReading{Celsius: maximum, Source: "redfish", Confidence: "medium"}, nil
+	return result, nil
 }
 
 type cachedTemperatureProvider struct {
@@ -166,7 +188,7 @@ func (provider *cachedTemperatureProvider) ReadCPUTemperature(ctx context.Contex
 
 func configuredTemperatureProviders() []CPUTemperatureProvider {
 	providers := make([]CPUTemperatureProvider, 0, 2)
-	ipmi := configuredHostHealth()
+	ipmi := configuredHostHealthAt("/")
 	if ipmi.ipmi != "" && ipmi.ipmiError == "" {
 		providers = append(providers, &cachedTemperatureProvider{provider: IPMITemperatureProvider{Command: ipmi.ipmi, Args: ipmi.ipmiArgs}, cacheFor: 15 * time.Second})
 	}

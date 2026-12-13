@@ -3,15 +3,20 @@ set -eu
 
 PROGRAM=${0##*/}
 
-# Ed25519 public key for the XIRANG release signing key. The matching private
-# key signs dist/SHA256SUMS during the tagged release workflow. Verifying the
-# manifest against a key that ships with this script is what makes a substituted
-# release detectable: the archive and its checksums arrive over the same channel
-# from the same GitHub Release, so the checksum alone proves only that the two
-# agree with each other.
-RELEASE_SIGNING_PUBLIC_KEY='-----BEGIN PUBLIC KEY-----
-MCowBQYDK2VwAyEAP2bewUoBIEUWCEo5KNibWE9HGOY8i85URlC6tVRUlyU=
------END PUBLIC KEY-----'
+# The verification file is provisioned independently on every host.
+RELEASE_SIGNING_PUBLIC_KEY=
+VERIFIER_SHA256='3a2f9789017e3672d9309efb8489710c77b6a17cdbb5610050c198787d9e23c2'
+load_verifier() {
+    verifier=/etc/xirang/release-signing.pub
+    [ -f "$verifier" ] && [ -r "$verifier" ] ||
+        fail "Provision the release verification file as described in docs/user/LIFECYCLE.md"
+    [ "$(wc -c < "$verifier")" -le 4096 ] || fail "Invalid verification file"
+    RELEASE_SIGNING_PUBLIC_KEY=$(cat "$verifier")
+    actual=$(printf '%s\n' "$RELEASE_SIGNING_PUBLIC_KEY" | sha256sum | awk '{print $1}')
+    [ "$actual" = "$VERIFIER_SHA256" ] && [ "$(sha256sum "$verifier" | awk '{print $1}')" = "$actual" ] ||
+        fail "Release verification file fingerprint mismatch"
+}
+
 REPOSITORY=${XIRANG_GITHUB_REPOSITORY:-AkaseToshiyuki/XIRANG-System}
 RELEASE_VERSION=${XIRANG_VERSION:-latest}
 ARCHIVE_PATH=
@@ -19,9 +24,15 @@ EXPECTED_SHA256=
 SKIP_DEPENDENCIES=0
 ALLOW_UNSYNCHRONIZED_CLOCK=0
 NONINTERACTIVE=0
+UPGRADE=0
+PREPARE_UPDATER=0
+EXISTING=0
 DESTDIR_VALUE=
 TEMP_DIR=
 CURL_CONFIG=
+CA_STORE_RETRIED=0
+PATH="${PATH}:/usr/sbin:/sbin"
+export PATH
 
 usage() {
     cat <<EOF
@@ -40,8 +51,10 @@ Options:
   --skip-dependencies        Do not invoke the host package manager
   --allow-unsynchronized-clock
                              Continue when NTP cannot synchronize (not recommended)
+  --prepare-updater          Bootstrap the receiver once on a pre-1.6.4 worker
+  --upgrade                  Consent to a rolling upgrade on an enrolled controller
   --non-interactive          Install files without the role setup wizard
-  --destdir PATH             Stage files below PATH without root (testing/package use)
+  --destdir PATH             Stage files below PATH without root
   -h, --help                 Show this help
 
 EOF
@@ -97,6 +110,14 @@ while [ "$#" -gt 0 ]; do
             ;;
         --allow-unsynchronized-clock)
             ALLOW_UNSYNCHRONIZED_CLOCK=1
+            shift
+            ;;
+        --prepare-updater)
+            PREPARE_UPDATER=1
+            shift
+            ;;
+        --upgrade)
+            UPGRADE=1
             shift
             ;;
         --non-interactive)
@@ -163,6 +184,9 @@ else
         *) fail "--destdir must be an absolute path" ;;
     esac
 fi
+if [ ! -t 0 ]; then
+    NONINTERACTIVE=1
+fi
 
 run_root() {
     if [ -n "${SUDO}" ]; then
@@ -172,80 +196,242 @@ run_root() {
     fi
 }
 
+legacy_ed25519() {
+    # OpenSSL 1.1.1 exposes one-shot Ed25519 verification through libcrypto,
+    # although its pkeyutl command does not expose the raw-message operation.
+    python3 -I - "${RELEASE_SIGNING_PUBLIC_KEY}" "$@" <<'PY'
+import ctypes as c
+import sys
+
+for soname in ("libcrypto.so.1.1", "libcrypto.so.3", "libcrypto.so"):
+    try:
+        lib = c.CDLL(soname)
+        verify = lib.EVP_DigestVerify
+        break
+    except (OSError, AttributeError):
+        continue
+else:
+    sys.exit(2)
+
+pointer = c.c_void_p
+
+def function(name, result, *arguments):
+    entry = getattr(lib, name)
+    entry.restype = result
+    entry.argtypes = arguments
+    return entry
+
+bio_new = function("BIO_new_mem_buf", pointer, c.c_char_p, c.c_int)
+bio_free = function("BIO_free", c.c_int, pointer)
+key_read = function("PEM_read_bio_PUBKEY", pointer, pointer, pointer, pointer, pointer)
+key_free = function("EVP_PKEY_free", None, pointer)
+context_new = function("EVP_MD_CTX_new", pointer)
+context_free = function("EVP_MD_CTX_free", None, pointer)
+init = function("EVP_DigestVerifyInit", c.c_int, pointer, pointer, pointer, pointer, pointer)
+verify.restype = c.c_int
+verify.argtypes = (pointer, c.c_char_p, c.c_size_t, c.c_char_p, c.c_size_t)
+
+public_key = sys.argv[1].encode("ascii")
+bio = bio_new(public_key, len(public_key))
+if not bio:
+    sys.exit(2)
+key = key_read(bio, None, None, None)
+bio_free(bio)
+if not key:
+    sys.exit(2)
+context = context_new()
+try:
+    if not context or init(context, None, None, None, key) != 1:
+        sys.exit(2)
+    if len(sys.argv) == 2:
+        sys.exit(0)
+    with open(sys.argv[2], "rb") as manifest, open(sys.argv[3], "rb") as signature:
+        message = manifest.read(131073)
+        signed = signature.read(65)
+    if len(message) > 131072 or len(signed) != 64:
+        sys.exit(1)
+    sys.exit(0 if verify(context, signed, len(signed), message, len(message)) == 1 else 1)
+finally:
+    context_free(context)
+    key_free(key)
+PY
+}
+
+signature_backend() {
+    if command -v openssl >/dev/null 2>&1 && openssl pkeyutl -help 2>&1 | grep -q -- '-rawin'; then
+        printf '%s\n' openssl
+    elif command -v python3 >/dev/null 2>&1 && legacy_ed25519 >/dev/null 2>&1; then
+        printf '%s\n' libcrypto
+    else
+        return 1
+    fi
+}
+
+has_https_ca_store() {
+    for ca_file in "${CURL_CA_BUNDLE:-}" "${SSL_CERT_FILE:-}" /etc/ssl/certs/ca-certificates.crt \
+        /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/cert.pem; do
+        [ -n "${ca_file}" ] && [ -s "${ca_file}" ] && return 0
+    done
+    [ -n "${SSL_CERT_DIR:-}" ] && [ -d "${SSL_CERT_DIR}" ]
+}
+
+has_json_reader() {
+    command -v jq >/dev/null 2>&1 || { command -v python3 >/dev/null 2>&1 && python3 -I -c 'import json' >/dev/null 2>&1; }
+}
+
 missing_runtime_commands() {
-    missing=
-    for command_name in tar sha256sum openssl install ping ip lspci sensors ssh sshd ssh-keygen exportfs mount.nfs; do
+    set -- tar gzip sha256sum install
+    if [ -z "${DESTDIR_VALUE}" ]; then
+        set -- "$@" ping ssh sshd ssh-keygen sudo visudo mountpoint mount umount mount.nfs
+        if ! command -v ip >/dev/null 2>&1 || ! ip -j route show >/dev/null 2>&1; then
+            printf '%s\n' ip-json
+        fi
+        if command -v systemctl >/dev/null 2>&1; then
+            set -- "$@" useradd groupadd usermod systemd-tmpfiles
+        elif ! command -v useradd >/dev/null 2>&1 && ! command -v adduser >/dev/null 2>&1; then
+            set -- "$@" useradd
+        fi
+        if [ "${XIRANG_NFS_CLIENT_ONLY:-0}" != "1" ]; then
+            set -- "$@" exportfs rpc.nfsd
+        fi
+    fi
+    if [ -z "${ARCHIVE_PATH}" ]; then
+        set -- "$@" curl
+        if ! has_json_reader; then
+            set -- "$@" jq
+        fi
+        if ! command -v curl >/dev/null 2>&1 && ! has_https_ca_store; then
+            printf '%s\n' ca-certificates
+        fi
+    fi
+    if [ -z "${EXPECTED_SHA256}" ] && ! signature_backend >/dev/null; then
+        printf '%s\n' ed25519-verifier
+    fi
+    for command_name do
         if ! command -v "${command_name}" >/dev/null 2>&1; then
-            missing="${missing} ${command_name}"
+            printf '%s\n' "${command_name}"
         fi
     done
-    if [ -z "${ARCHIVE_PATH}" ]; then
-        for command_name in curl jq; do
-            if ! command -v "${command_name}" >/dev/null 2>&1; then
-                missing="${missing} ${command_name}"
-            fi
-        done
-    fi
-    printf '%s' "${missing}"
+}
+
+package_for() {
+    case "$1:$2" in
+        emerge:ca-certificates) printf '%s\n' app-misc/ca-certificates ;;
+        emerge:curl) printf '%s\n' net-misc/curl ;;
+        emerge:jq) printf '%s\n' app-misc/jq ;;
+        emerge:tar) printf '%s\n' app-arch/tar ;;
+        emerge:gzip) printf '%s\n' app-arch/gzip ;;
+        emerge:sha256sum|emerge:install) printf '%s\n' sys-apps/coreutils ;;
+        emerge:ed25519-verifier) printf '%s\n' dev-libs/openssl ;;
+        emerge:ip-json) printf '%s\n' sys-apps/iproute2 ;;
+        emerge:ping) printf '%s\n' net-misc/iputils ;;
+        emerge:mountpoint|emerge:mount|emerge:umount) printf '%s\n' sys-apps/util-linux ;;
+        emerge:ssh|emerge:sshd|emerge:ssh-keygen) printf '%s\n' net-misc/openssh ;;
+        emerge:sudo|emerge:visudo) printf '%s\n' app-admin/sudo ;;
+        emerge:useradd|emerge:groupadd|emerge:usermod) printf '%s\n' sys-apps/shadow ;;
+        emerge:systemd-tmpfiles) printf '%s\n' sys-apps/systemd ;;
+        emerge:mount.nfs|emerge:exportfs|emerge:rpc.nfsd) printf '%s\n' net-fs/nfs-utils ;;
+        *:ca-certificates|*:curl|*:jq|*:tar|*:gzip) printf '%s\n' "$2" ;;
+        *:sha256sum|*:install) printf '%s\n' coreutils ;;
+        *:ed25519-verifier) printf '%s\n' openssl ;;
+        dnf:ip-json|yum:ip-json) printf '%s\n' iproute ;;
+        *:ip-json) printf '%s\n' iproute2 ;;
+        apt-get:ping) printf '%s\n' iputils-ping ;;
+        *:ping) printf '%s\n' iputils ;;
+        apt-get:mount|apt-get:umount) printf '%s\n' mount ;;
+        *:mountpoint|*:mount|*:umount) printf '%s\n' util-linux ;;
+        apt-get:ssh|apt-get:ssh-keygen) printf '%s\n' openssh-client ;;
+        dnf:ssh|dnf:ssh-keygen|yum:ssh|yum:ssh-keygen) printf '%s\n' openssh-clients ;;
+        apt-get:sshd|dnf:sshd|yum:sshd) printf '%s\n' openssh-server ;;
+        *:ssh|*:sshd|*:ssh-keygen) printf '%s\n' openssh ;;
+        *:sudo|*:visudo) printf '%s\n' sudo ;;
+        apt-get:useradd|apt-get:groupadd|apt-get:usermod) printf '%s\n' passwd ;;
+        dnf:useradd|dnf:groupadd|dnf:usermod|yum:useradd|yum:groupadd|yum:usermod) printf '%s\n' shadow-utils ;;
+        *:useradd|*:groupadd|*:usermod) printf '%s\n' shadow ;;
+        *:systemd-tmpfiles) printf '%s\n' systemd ;;
+        apt-get:mount.nfs) printf '%s\n' nfs-common ;;
+        apt-get:exportfs|apt-get:rpc.nfsd) printf '%s\n' nfs-kernel-server ;;
+        zypper:mount.nfs) printf '%s\n' nfs-client ;;
+        zypper:exportfs|zypper:rpc.nfsd) printf '%s\n' nfs-kernel-server ;;
+        *:mount.nfs|*:exportfs|*:rpc.nfsd) printf '%s\n' nfs-utils ;;
+        *) fail "no package mapping for $2 on $1" ;;
+    esac
+}
+
+package_manager() {
+    for candidate in apt-get dnf yum zypper pacman apk xbps-install emerge; do
+        if command -v "${candidate}" >/dev/null 2>&1; then
+            printf '%s\n' "${candidate}"
+            return
+        fi
+    done
+    return 1
+}
+
+install_packages() {
+    package_manager_name=$1
+    shift
+    case "${package_manager_name}" in
+        apt-get)
+            run_root apt-get update &&
+                run_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$@"
+            ;;
+        dnf|yum) run_root "${package_manager_name}" install -y "$@" ;;
+        zypper) run_root zypper --non-interactive install "$@" ;;
+        pacman) run_root pacman -S --needed --noconfirm "$@" ;;
+        apk) run_root apk add "$@" ;;
+        xbps-install) run_root xbps-install -Sy "$@" ;;
+        emerge) run_root emerge --noreplace "$@" ;;
+    esac
 }
 
 install_dependencies() {
-    if [ -n "${DESTDIR_VALUE}" ]; then
-        log "Staging mode: host runtime dependencies are not changed."
-        return
-    fi
     missing=$(missing_runtime_commands)
     if [ -z "${missing}" ]; then
         log "Required host tools are already installed."
         return
     fi
-    if [ "${SKIP_DEPENDENCIES}" -eq 1 ]; then
-        fail "missing required commands:${missing}"
+    missing_summary=$(printf '%s' "${missing}" | tr '\n' ' ')
+    if [ "${SKIP_DEPENDENCIES}" -eq 1 ] || [ -n "${DESTDIR_VALUE}" ]; then
+        case " ${missing_summary} " in
+            *" ed25519-verifier "*)
+                log "Use openssl pkeyutl -rawin, or existing Python 3 with Ed25519-capable libcrypto. A trusted SHA-256 can be supplied with --sha256."
+                ;;
+        esac
+        fail "missing required tools: ${missing_summary}"
     fi
-    log "Installing missing host tools:${missing}"
-    if command -v apt-get >/dev/null 2>&1; then
-        run_root apt-get update
-        run_root env DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            ca-certificates curl jq tar coreutils openssl iproute2 iputils-ping \
-            util-linux pciutils lm-sensors openssh-client openssh-server nfs-common nfs-kernel-server
-    elif command -v dnf >/dev/null 2>&1; then
-        run_root dnf install -y \
-            ca-certificates curl jq tar coreutils openssl iproute iputils \
-            util-linux pciutils lm_sensors shadow-utils openssh-clients openssh-server nfs-utils
-    elif command -v yum >/dev/null 2>&1; then
-        run_root yum install -y \
-            ca-certificates curl jq tar coreutils openssl iproute iputils \
-            util-linux pciutils lm_sensors shadow-utils openssh-clients openssh-server nfs-utils
-    elif command -v zypper >/dev/null 2>&1; then
-        run_root zypper --non-interactive install \
-            ca-certificates curl jq tar coreutils openssl iproute2 iputils \
-            util-linux pciutils sensors shadow openssh nfs-client nfs-kernel-server
-    elif command -v pacman >/dev/null 2>&1; then
-        run_root pacman -S --needed --noconfirm \
-            ca-certificates curl jq tar coreutils openssl iproute2 iputils \
-            util-linux pciutils lm_sensors shadow openssh nfs-utils
-    elif command -v apk >/dev/null 2>&1; then
-        run_root apk add \
-            ca-certificates curl jq tar coreutils openssl iproute2 iputils \
-            util-linux pciutils lm-sensors shadow openssh-client nfs-utils
-    elif command -v xbps-install >/dev/null 2>&1; then
-        run_root xbps-install -Sy \
-            ca-certificates curl jq tar coreutils openssl iproute2 iputils \
-            util-linux pciutils lm_sensors shadow openssh nfs-utils
-    elif command -v emerge >/dev/null 2>&1; then
-        run_root emerge --noreplace \
-            net-misc/curl app-misc/jq app-arch/tar sys-apps/coreutils dev-libs/openssl \
-            sys-apps/iproute2 net-misc/iputils sys-apps/util-linux \
-            sys-apps/pciutils sys-apps/lm-sensors net-misc/openssh net-fs/nfs-utils
-    else
-        fail "no supported package manager found; install these commands:${missing}"
-    fi
-
+    manager=$(package_manager) || fail "no supported package manager found. Install these tools: ${missing_summary}"
+    set --
+    for command_name in ${missing}; do
+        package=$(package_for "${manager}" "${command_name}")
+        case " $* " in
+            *" ${package} "*) ;;
+            *) set -- "$@" "${package}" ;;
+        esac
+    done
+    log "Installing missing host tools: ${missing_summary}"
+    install_packages "${manager}" "$@"
     missing=$(missing_runtime_commands)
-    [ -z "${missing}" ] || fail "dependency installation did not provide:${missing}"
+    [ -z "${missing}" ] || fail "dependency installation did not provide: $(printf '%s' "${missing}" | tr '\n' ' ')"
 }
 
-install_dependencies
+if [ -z "${DESTDIR_VALUE}" ] &&
+   ! command -v systemctl >/dev/null 2>&1 &&
+   { ! command -v rc-service >/dev/null 2>&1 || ! command -v rc-update >/dev/null 2>&1; }; then
+    fail "XIRANG service installation requires systemd or OpenRC"
+fi
+
+if [ "${PREPARE_UPDATER}" = 1 ] && { [ "${UPGRADE}" = 1 ] || [ -n "${DESTDIR_VALUE}" ] ||
+    ! run_root test -s /var/lib/xirang-agent/state.json || run_root test -e /var/lib/xirang/admin.token; }; then
+    fail "--prepare-updater is only for an enrolled worker"
+fi
+if [ -z "${DESTDIR_VALUE}" ] && { run_root test -e /var/lib/xirang-agent/state.json || run_root test -e /var/lib/xirang/admin.token; }; then
+    EXISTING=1
+elif [ "${UPGRADE}" = 1 ]; then
+    fail "--upgrade requires an enrolled controller"
+else
+    install_dependencies
+fi
 
 time_sync_is_ready() {
     if command -v timedatectl >/dev/null 2>&1; then
@@ -268,7 +454,7 @@ install_time_sync_package() {
     log "Installing Chrony for cluster clock synchronization."
     if command -v apt-get >/dev/null 2>&1; then
         run_root apt-get update
-        run_root env DEBIAN_FRONTEND=noninteractive apt-get install -y chrony
+        run_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends chrony
     elif command -v dnf >/dev/null 2>&1; then
         run_root dnf install -y chrony
     elif command -v yum >/dev/null 2>&1; then
@@ -349,13 +535,7 @@ ensure_time_sync() {
     fail "clock synchronization was not confirmed; check NTP connectivity or rerun with --allow-unsynchronized-clock"
 }
 
-ensure_time_sync
-
-if [ -z "${DESTDIR_VALUE}" ] &&
-   ! command -v systemctl >/dev/null 2>&1 &&
-   ! command -v rc-service >/dev/null 2>&1; then
-    fail "XIRANG service installation requires systemd or OpenRC"
-fi
+if [ "${EXISTING}" = 0 ]; then ensure_time_sync; fi
 
 TEMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/xirang-install.XXXXXX")
 umask 077
@@ -380,18 +560,72 @@ read_token() {
     unset GITHUB_TOKEN GH_TOKEN
 }
 
+restore_https_ca_store() {
+    [ "${CA_STORE_RETRIED}" -eq 0 ] && [ "${SKIP_DEPENDENCIES}" -eq 0 ] && [ -z "${DESTDIR_VALUE}" ] || return 1
+    [ -z "${CURL_CA_BUNDLE:-}${SSL_CERT_FILE:-}${SSL_CERT_DIR:-}" ] || return 1
+    if has_https_ca_store; then
+        return 1
+    fi
+    ca_manager=$(package_manager) || return 1
+    CA_STORE_RETRIED=1
+    log "Installing the system CA certificates for HTTPS downloads."
+    install_packages "${ca_manager}" "$(package_for "${ca_manager}" ca-certificates)"
+}
+
 curl_to_file() {
     output=$1
     accept=$2
     url=$3
     if [ -n "${CURL_CONFIG}" ]; then
-        curl --config "${CURL_CONFIG}" --fail --silent --show-error \
-            --location --retry 3 --connect-timeout 15 \
-            -H "Accept: ${accept}" -o "${output}" "${url}"
+        set -- --config "${CURL_CONFIG}"
     else
-        curl --fail --silent --show-error --location --retry 3 \
-            --connect-timeout 15 -H "Accept: ${accept}" \
-            -o "${output}" "${url}"
+        set --
+    fi
+    download_retries=0
+    while :; do
+        if curl "$@" --fail --silent --show-error --location --retry 3 \
+            --connect-timeout 15 --speed-limit 1 --speed-time 30 \
+            -H "Accept: ${accept}" -o "${output}" -- "${url}"; then
+            return 0
+        else
+            download_status=$?
+        fi
+        # curl's standard retry policy does not include early TLS and TCP EOF.
+        case "${download_status}" in
+            60|77)
+                restore_https_ca_store || return "${download_status}"
+                continue
+                ;;
+            35|56) ;;
+            *) return "${download_status}" ;;
+        esac
+        [ "${download_retries}" -lt 2 ] || return "${download_status}"
+        download_retries=$((download_retries + 1))
+        sleep "${download_retries}"
+    done
+}
+
+release_asset() {
+    if command -v jq >/dev/null 2>&1; then
+        jq -r --arg mode "$1" --arg name "$2" --arg field "$3" '
+            [.assets[]? | select(if $mode == "suffix" then (.name | endswith($name)) else .name == $name end)][0][$field] // empty
+        ' "${metadata}"
+    else
+        python3 -I - "${metadata}" "$@" <<'PY'
+import json
+import sys
+
+path, mode, name, field = sys.argv[1:]
+with open(path, encoding="utf-8") as response:
+    release = json.load(response)
+for asset in release.get("assets", []):
+    asset_name = asset.get("name", "")
+    if (asset_name.endswith(name) if mode == "suffix" else asset_name == name):
+        value = asset.get(field)
+        if isinstance(value, str):
+            print(value)
+        break
+PY
     fi
 }
 
@@ -399,16 +633,17 @@ archive_name=
 checksum_file="${TEMP_DIR}/SHA256SUMS"
 signature_file="${TEMP_DIR}/SHA256SUMS.sig"
 
-# verify_release_signature checks the checksum manifest against the release
-# signing key embedded above. It reports a missing capability separately from a
-# failed check so an old OpenSSL is never mistaken for a tampered release.
 verify_release_signature() {
-    if ! openssl pkeyutl -help 2>&1 | grep -q -- '-rawin'; then
-        fail "openssl is too old to verify Ed25519 release signatures; install OpenSSL 1.1.1 or newer, or pass --sha256"
-    fi
-    printf '%s\n' "${RELEASE_SIGNING_PUBLIC_KEY}" > "${TEMP_DIR}/release-signing.pub"
-    openssl pkeyutl -verify -pubin -inkey "${TEMP_DIR}/release-signing.pub" \
-        -rawin -in "${checksum_file}" -sigfile "${signature_file}" >/dev/null 2>&1
+    backend=$(signature_backend) ||
+        fail "Ed25519 verification requires openssl pkeyutl -rawin or existing Python 3 with Ed25519-capable libcrypto. For a trusted local digest, pass --sha256."
+    case "${backend}" in
+        openssl)
+            printf '%s\n' "${RELEASE_SIGNING_PUBLIC_KEY}" > "${TEMP_DIR}/release-signing.pub"
+            openssl pkeyutl -verify -pubin -inkey "${TEMP_DIR}/release-signing.pub" \
+                -rawin -in "${checksum_file}" -sigfile "${signature_file}" >/dev/null 2>&1
+            ;;
+        libcrypto) legacy_ed25519 "${checksum_file}" "${signature_file}" >/dev/null 2>&1 ;;
+    esac
 }
 if [ -n "${ARCHIVE_PATH}" ]; then
     [ -f "${ARCHIVE_PATH}" ] || fail "archive not found: ${ARCHIVE_PATH}"
@@ -444,25 +679,33 @@ else
     if ! curl_to_file "${metadata}" "application/vnd.github+json" "${release_endpoint}"; then
         fail "unable to read the GitHub Release; verify the repository, version, and network connection"
     fi
-    asset_url=$(jq -r --arg suffix "-linux-${ARCH}.tar.gz" \
-        '[.assets[] | select(.name | endswith($suffix))][0].url // empty' "${metadata}")
-    archive_name=$(jq -r --arg suffix "-linux-${ARCH}.tar.gz" \
-        '[.assets[] | select(.name | endswith($suffix))][0].name // empty' "${metadata}")
-    checksum_url=$(jq -r \
-        '[.assets[] | select(.name == "SHA256SUMS")][0].url // empty' "${metadata}")
-    signature_url=$(jq -r \
-        '[.assets[] | select(.name == "SHA256SUMS.sig")][0].url // empty' "${metadata}")
+    asset_url=$(release_asset suffix "-linux-${ARCH}.tar.gz" url)
+    archive_name=$(release_asset suffix "-linux-${ARCH}.tar.gz" name)
     [ -n "${asset_url}" ] ||
         fail "release has no Linux ${ARCH} archive"
-    [ -n "${checksum_url}" ] ||
-        fail "release has no SHA256SUMS asset"
+    case "${archive_name}" in
+        *[!A-Za-z0-9_.-]*|""|.*) fail "release contains an invalid archive filename" ;;
+    esac
+
+    if [ -z "${EXPECTED_SHA256}" ]; then
+        checksum_url=$(release_asset exact SHA256SUMS url)
+        signature_url=$(release_asset exact SHA256SUMS.sig url)
+        [ -n "${checksum_url}" ] && [ -n "${signature_url}" ] ||
+            fail "release is missing SHA256SUMS or SHA256SUMS.sig"
+        curl_to_file "${checksum_file}" "application/octet-stream" "${checksum_url}"
+        curl_to_file "${signature_file}" "application/octet-stream" "${signature_url}"
+    fi
 
     ARCHIVE_PATH="${TEMP_DIR}/${archive_name}"
     log "Downloading ${archive_name}."
     curl_to_file "${ARCHIVE_PATH}" "application/octet-stream" "${asset_url}"
-    curl_to_file "${checksum_file}" "application/octet-stream" "${checksum_url}"
-    if [ -n "${signature_url}" ]; then
-        curl_to_file "${signature_file}" "application/octet-stream" "${signature_url}"
+    if [ "${EXISTING}" = 1 ] && run_root test -e /var/lib/xirang/admin.token; then
+        case "${ARCH}" in amd64) peer=arm64 ;; arm64) peer=amd64 ;; esac
+        peer_name=${archive_name%-linux-*}-linux-${peer}.tar.gz
+        peer_url=$(release_asset exact "${peer_name}" url)
+        if [ -n "${peer_url}" ]; then
+            curl_to_file "${TEMP_DIR}/${peer_name}" "application/octet-stream" "${peer_url}"
+        fi
     fi
 fi
 
@@ -472,6 +715,7 @@ fi
 if [ -z "${EXPECTED_SHA256}" ]; then
     [ -s "${signature_file}" ] ||
         fail "release is not signed; publish SHA256SUMS.sig alongside it, or pass --sha256 with a digest you trust"
+    load_verifier
     verify_release_signature ||
         fail "SHA256SUMS signature does not match the XIRANG release signing key; do not install this package"
     log "Release signature verified."
@@ -542,12 +786,17 @@ if [ -n "${DESTDIR_VALUE}" ]; then
 else
     run_root env \
         SOURCE_DIR="${package_root}" \
+        XIRANG_SKIP_DEPENDENCIES="${SKIP_DEPENDENCIES}" \
+        XIRANG_PREPARE_UPDATER="${PREPARE_UPDATER}" \
+        XIRANG_UPGRADE="${UPGRADE}" XIRANG_ARCHIVE="${ARCHIVE_PATH}" \
         XIRANG_NONINTERACTIVE="${NONINTERACTIVE}" \
+        XIRANG_NFS_CLIENT_ONLY="${XIRANG_NFS_CLIENT_ONLY:-0}" \
         sh "${package_root}/deploy/install/install.sh"
 fi
 
+if [ "${EXISTING}" = 1 ]; then exit 0; fi
 if [ "${NONINTERACTIVE}" -eq 1 ]; then
     log "Package installation completed. Run the service setup manually."
 else
-    log "XIRANG installation and guided initialization completed."
+    log "XIRANG installation completed."
 fi

@@ -2,10 +2,17 @@
 
 [English](DEPLOYMENT.md) | [简体中文](DEPLOYMENT.zh-CN.md)
 
-Applies to XIRANG **1.4.1**.
+[By role](FIELD_GUIDE.md) · [First install and upgrades](LIFECYCLE.md) · [Software, arrays and MPI](PARALLEL.md)
+
+Applies to XIRANG **1.7.0**.
 
 This guide installs a prebuilt native release. A container runtime is not
 required.
+
+The controller systemd units allow `AF_NETLINK` for route inspection used by
+SSH, file access and the shared network-path policy. Existing installations
+using a custom unit must retain that address family when upgrading; this does
+not grant `CAP_NET_ADMIN` or change host routes.
 
 ## Supported hosts
 
@@ -16,13 +23,20 @@ required.
 - TCP `8444` for controller-to-Agent communication
 - TCP `8844` temporarily when an Agent waits for Web approval
 
+Release executables are built with `CGO_ENABLED=0` for baseline AMD64 and
+ARM64 processors. They need no Go installation or dynamic libc loader. The
+controller's TLS and authenticated API and its local Agent enrollment were
+verified on Debian 11 with Linux 5.10 on an AMD64 CPU without AVX. Native builds
+still require enabled Landlock ABI 3 or newer (Linux 6.2+), and other features
+depend on their kernel and service prerequisites.
+
 Limit these ports to trusted cluster networks with the host firewall.
 
 ## Guided installation
 
 ```bash
 git clone https://github.com/AkaseToshiyuki/XIRANG-System.git
-cd XIRANG
+cd XIRANG-System
 ./install.sh
 ```
 
@@ -38,6 +52,26 @@ The installer:
 
 The script never reads, stores, or uploads a sudo password. Only the local
 `sudo` program handles it.
+An existing Agent enrollment is preserved on reinstall. Use
+`--non-interactive` to install package files without running guided setup.
+
+The package manager receives only the packages that supply missing required
+tools. Offline archives use no `curl` or JSON reader. Online downloads use
+`curl` and either `jq` or an existing Python 3 standard library. An HTTPS trust
+store that already works is reused. Use `--skip-dependencies` with an archive
+if the host must avoid package repositories entirely. With `--destdir`, the
+installer only checks tools required for the chosen download, verification and
+staging path.
+
+Running nodes need SSH, an NFS client, and an `ip` with JSON route output plus
+`ping` for source-bound path probes. Storage nodes also need the NFS server
+tools. Set `XIRANG_NFS_CLIENT_ONLY=1` on client-only nodes. The guided controller
+setup uses `flock` for SSH key creation and `findmnt` to identify the shared
+storage filesystem. Both tools are provided by util-linux on Ubuntu and Debian.
+Choose the controller role to initialize the default share and its bundled job
+files. The worker role leaves the mountpoint available for the controller's NFS export.
+`lspci` is optional for descriptive PCI device names. Temperature collection
+does not require the `sensors` command.
 
 Reliable wall-clock synchronization is required for mTLS certificate validity,
 OIDC sessions, telemetry ordering, and accounting. Ordinary NTP is sufficient;
@@ -60,29 +94,39 @@ handshake using the existing cluster CA.
 Install a specific release:
 
 ```bash
-./install.sh --version 1.4.1
+./install.sh --version RELEASE_TAG
 ```
+
+The installer defaults to the public repository. For access to a private
+release, set `GH_TOKEN` or `GITHUB_TOKEN` in the environment and pass the
+authorized repository as `--repo OWNER/REPO`.
+
+```bash
+./install.sh --repo OWNER/REPO --version 1.7.0
+```
+
+To pin a rebuild, use its full release tag. The example above installs product version 1.7.0.
 
 Install a downloaded package. The installer reads `SHA256SUMS` and
 `SHA256SUMS.sig` from the same directory:
 
 ```bash
-./install.sh --archive ~/Downloads/xirang-1.4.1-linux-amd64.tar.gz
+./install.sh --archive ~/Downloads/xirang-1.7.0-linux-amd64.tar.gz
 ```
 
 If no checksum file is present, supply a trusted SHA-256 value:
 
 ```bash
 ./install.sh \
-  --archive ~/Downloads/xirang-1.4.1-linux-amd64.tar.gz \
+  --archive ~/Downloads/xirang-1.7.0-linux-amd64.tar.gz \
   --sha256 EXPECTED_SHA256
 ```
 
 ## How a release is trusted
 
 Every release publishes `SHA256SUMS.sig`, an Ed25519 signature over the checksum
-manifest. The installer verifies it against a public key embedded in
-`install.sh` before it reads a single checksum, and refuses to continue when the
+manifest. The installer verifies it against the trusted release verification key described in
+[the installation guide](LIFECYCLE.md) before it reads a single checksum, and refuses to continue when the
 signature is absent or does not match.
 
 The checksum alone cannot establish trust, because the package and the manifest
@@ -91,12 +135,15 @@ one can replace the other. The signature is what makes a substituted release
 detectable, because producing it requires the private key, which never leaves
 the release workflow.
 
-Verifying requires OpenSSL 1.1.1 or newer, which the installer adds to the host
-tools it installs.
+The installer uses `openssl pkeyutl -rawin` when available. On older systems
+it can use an existing Python 3 standard library and an Ed25519-capable system
+`libcrypto`, including OpenSSL 1.1.1. Both paths validate the original signed
+manifest bytes before any archive code can run.
 
 Passing `--sha256` establishes the same trust out of band — you assert a digest
-you already have — and therefore replaces the signature check. Use it for an
-air-gapped install, or to install a release published before signing existed.
+you already have — and therefore replaces the signature check. For offline
+signature verification, bring the archive, `SHA256SUMS`, and `SHA256SUMS.sig`
+from the same release.
 
 ## Initialize a controller
 
@@ -104,7 +151,7 @@ Choose `controller` in the wizard and enter an IP address reachable from the
 managed nodes. The installer starts the controller, enrolls its local Agent, and
 prints the Web address.
 
-Open `https://CONTROLLER_IP:8899` and create the first administrator account.
+Open `https://CONTROLLER_IP:8899` and enter the installation credential from `/var/lib/xirang/setup.token` to create the first administrator account.
 The emergency bootstrap token is stored at `/var/lib/xirang/admin.token` with
 restricted file permissions. Use Web accounts and scoped API tokens for normal
 operation.
@@ -129,8 +176,10 @@ a user does not create a Linux login account on any node. The administrator may
 select a default user group for future registrations in Identity management, or
 leave the default unset.
 
-The native package creates only non-login service identities. `xirang-operator`
-runs administrator Web terminals without root or sudo access. Native assignments
+The native package creates only non-login service identities. Browser terminals
+authenticate to the target node with the SSH username and password entered by the
+user; provision trusted host keys in the controller's `--terminal-known-hosts` file.
+The legacy Agent PTY identity `xirang-operator` is not used by the browser SSH path. Native assignments
 receive temporary numeric UIDs from `200000-265535` by default; these identities
 exist only while work is active and are not written to `/etc/passwd`. The range can
 be changed with `--executor-task-uid-min` and `--executor-task-uid-max`, but it must
@@ -174,13 +223,13 @@ After changing another shared path, restart the affected service during a
 maintenance window so its systemd mount namespace receives the new policy.
 Drain running jobs before restarting an Agent.
 
-To replace the built-in share, add `-default-shared-space=false` to the
-controller's existing `XIRANGD_ARGS` and restart it in a maintenance window.
-This disables automatic recreation and permits unsharing `share_default`;
-it does not remove any share or data by itself. First create and verify the
-replacement, migrate any required artifacts, and update the controller's
-`-job-artifact-root` and build root flags before unsharing the old space.
-The default remains automatically managed and protected unless this flag is set.
+The primary share and its managed Build volume are protected from unsharing.
+The `-default-shared-space=false` controller flag disables automatic creation
+of the built-in share. Existing primary volumes retain deletion protection.
+Administrators can manage each volume's capacity limit on the Shared storage
+page when the source filesystem supports project quotas.
+
+For a migrated Build directory that inherits the primary volume’s filesystem project, both volumes share one limit. Use **Set shared limit** on Build to edit the primary volume’s limit. An independent Build project has its own limit.
 
 For a NAS-backed source, mount the remote filesystem at the exact source path
 before registering it. Configure persistent mounting and systemd dependencies
@@ -207,6 +256,23 @@ and trusted; API ownership checks are not a direct NFS/SSH tenant boundary.
 See [shared storage](USAGE.md#configure-shared-storage) for rollout and failure
 semantics. Removing the new flag is necessary before an Agent binary rollback;
 file-only sudo rules intentionally do not restore legacy SSH mount mutation.
+
+When promoting an enrolled worker to a storage source, install the controller's
+public key for the node's configured SSH user. Verify the node's SSH host key
+and enrollment ID first. Read the public-key fingerprint on the controller with
+`ssh-keygen -lf /var/lib/xirang/ssh/id_ed25519.pub -E sha256`. After upgrading the
+source Agent, run the following command there from the extracted release:
+
+```sh
+sudo /usr/bin/python3 -I deploy/install/provision-file-access.py \
+  --node-id "$NODE_ID" --ssh-user "$SSH_USER" --fingerprint "$CONTROLLER_FINGERPRINT" \
+  < controller.pub
+```
+
+Supply the controller's public key as `controller.pub`. The command checks the local
+node ID, installs a forced file-only SSH command and enumerates the seven sudo actions
+above. It preserves other keys and reports an error if the same key already has
+different permissions. Verify directory listing and capacity from the controller after export.
 
 ## Check services
 

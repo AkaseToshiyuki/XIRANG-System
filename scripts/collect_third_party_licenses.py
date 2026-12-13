@@ -12,7 +12,12 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 LICENSE_NAMES = ("LICENSE", "LICENSE.txt", "LICENSE.md", "COPYING", "NOTICE", "NOTICE.txt")
-WEB_ROOTS = ("@fontsource-variable/noto-sans-sc", "react", "react-dom")
+WEB_ROOTS = (
+    "@fontsource-variable/noto-sans-sc", "@fontsource-variable/jetbrains-mono",
+    "@xterm/xterm", "@xterm/addon-fit", "@xterm/addon-search",
+    "@xterm/addon-unicode11", "@xterm/addon-web-links", "@xterm/addon-webgl",
+    "react", "react-dom",
+)
 
 
 def go_modules() -> list[dict[str, str]]:

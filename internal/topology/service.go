@@ -1,6 +1,7 @@
 package topology
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -43,11 +44,19 @@ func NewService(repository Repository) *Service {
 func (service *Service) Report(ctx context.Context, nodeID, messageID string, observedAt time.Time, observation *xirangv1.TopologyObservation) (domain.TopologySnapshot, bool, error) {
 	if !validText(nodeID, 256, false) || !validText(messageID, 256, false) || observation == nil ||
 		len(observation.Routes) > 4096 || len(observation.Neighbors) > 4096 || len(observation.LldpNeighbors) > 256 ||
-		len(observation.PathProbes) > 4096 ||
+		len(observation.PathProbes) > 4096 || len(observation.InvalidatedProbeTargetIds) > 4096 ||
 		invalidObservedAt(observedAt, service.now()) {
 		return domain.TopologySnapshot{}, false, ErrInvalidReport
 	}
 	report := domain.NodeTopologyReport{MessageID: messageID, NodeID: nodeID, ObservedAt: observedAt.UTC(), ReceivedAt: service.now().UTC()}
+	report.PartialProbeWindow = observation.PartialProbeWindow || len(observation.PathProbes) > 0
+	for _, id := range observation.InvalidatedProbeTargetIds {
+		if !validText(id, 256, false) {
+			return domain.TopologySnapshot{}, false, ErrInvalidReport
+		}
+		report.InvalidatedProbeTargetIDs = append(report.InvalidatedProbeTargetIDs, id)
+	}
+	sort.Strings(report.InvalidatedProbeTargetIDs)
 	for _, route := range observation.Routes {
 		converted, ok := validatedRoute(route)
 		if !ok {
@@ -84,7 +93,7 @@ func (service *Service) Report(ctx context.Context, nodeID, messageID string, ob
 		return lldpKey(report.LLDPNeighbors[left]) < lldpKey(report.LLDPNeighbors[right])
 	})
 	sort.Slice(report.PathProbes, func(left, right int) bool {
-		return pathProbeKey(report.PathProbes[left]) < pathProbeKey(report.PathProbes[right])
+		return probeLess(report.PathProbes[left], report.PathProbes[right])
 	})
 	report.ContentHash = reportHash(report)
 	return service.repository.ApplyReport(ctx, report, buildSnapshot)
@@ -175,6 +184,13 @@ func validatedPathProbe(probe *xirangv1.NetworkPathProbe, observedAt time.Time) 
 	if sourceErr != nil || targetErr != nil || source.BitLen() != target.BitLen() ||
 		(probe.Reachable && probe.LatencyMicros <= 0) || (!probe.Reachable && probe.LatencyMicros != 0) {
 		return domain.NetworkPathProbe{}, false
+	}
+	if probe.ObservedAt != nil {
+		at := probe.ObservedAt.AsTime()
+		if probe.ObservedAt.CheckValid() != nil || at.After(observedAt) || at.Before(observedAt.Add(-24*time.Hour)) {
+			return domain.NetworkPathProbe{}, false
+		}
+		observedAt = at
 	}
 	return domain.NetworkPathProbe{
 		TargetNodeID:    probe.TargetNodeId,
@@ -290,8 +306,7 @@ func buildSnapshot(reports []domain.NodeTopologyReport, version uint64, generate
 		return snapshot.LLDP[left].NodeID+lldpKey(snapshot.LLDP[left]) < snapshot.LLDP[right].NodeID+lldpKey(snapshot.LLDP[right])
 	})
 	sort.Slice(snapshot.PathProbes, func(left, right int) bool {
-		return snapshot.PathProbes[left].NodeID+pathProbeKey(snapshot.PathProbes[left]) <
-			snapshot.PathProbes[right].NodeID+pathProbeKey(snapshot.PathProbes[right])
+		return probeLess(snapshot.PathProbes[left], snapshot.PathProbes[right])
 	})
 	return snapshot
 }
@@ -302,7 +317,9 @@ func reportHash(report domain.NodeTopologyReport) string {
 		Neighbors     []domain.TopologyNeighbor
 		LLDPNeighbors []domain.TopologyLLDPNeighbor
 		PathProbes    []domain.NetworkPathProbe
-	}{report.Routes, report.Neighbors, report.LLDPNeighbors, report.PathProbes})
+		Partial       bool
+		Invalidated   []string
+	}{report.Routes, report.Neighbors, report.LLDPNeighbors, report.PathProbes, report.PartialProbeWindow, report.InvalidatedProbeTargetIDs})
 	digest := sha256.Sum256(encoded)
 	return hex.EncodeToString(digest[:])
 }
@@ -355,9 +372,10 @@ func lldpKey(neighbor domain.TopologyLLDPNeighbor) string {
 	return strings.Join([]string{neighbor.LocalInterface, neighbor.ChassisID, neighbor.PortID}, "\x00")
 }
 
-func pathProbeKey(probe domain.NetworkPathProbe) string {
-	return strings.Join([]string{
-		probe.TargetNodeID, probe.SourceInterface, probe.SourceAddress,
-		probe.TargetInterface, probe.TargetAddress,
-	}, "\x00")
+// Keep the canonical ordering of the historical composite endpoint key
+// without allocating that full key twice per comparison.
+func probeLess(a, b domain.NetworkPathProbe) bool {
+	return cmp.Or(strings.Compare(a.NodeID+a.TargetNodeID, b.NodeID+b.TargetNodeID),
+		strings.Compare(a.SourceInterface, b.SourceInterface), strings.Compare(a.SourceAddress, b.SourceAddress),
+		strings.Compare(a.TargetInterface, b.TargetInterface), strings.Compare(a.TargetAddress, b.TargetAddress)) < 0
 }

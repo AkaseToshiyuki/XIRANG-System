@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -16,10 +17,12 @@ import (
 
 	xirangv1 "github.com/xirang-grid/xirang/gen/xirang/v1"
 	"github.com/xirang-grid/xirang/internal/domain"
+	"github.com/xirang-grid/xirang/internal/fleetrevision"
 	"github.com/xirang-grid/xirang/internal/identity"
 )
 
 const Capability = "host-health-v1"
+const OptionalSourceCapability = "host-health-optional-sources-v1"
 const OutboxCapability = "host-event-outbox-v1"
 const IdentifyCapability = "bmc-identify-v1"
 const MaxEvents = 256
@@ -34,6 +37,7 @@ var ErrUnavailable = errors.New("host health operation unavailable")
 type Repository interface {
 	PutNodeHealth(context.Context, domain.NodeHealthSnapshot, []domain.SystemEvent) error
 	PutSystemEvents(context.Context, string, []domain.SystemEvent) error
+	RegisteredNodeHealth(context.Context, []string) (map[string]json.RawMessage, error)
 	GetNodeHealth(context.Context, string) (domain.NodeHealthSnapshot, error)
 	ListSystemEvents(context.Context, string, string, int) ([]domain.SystemEvent, error)
 	AppendSystemNote(context.Context, domain.SystemEvent, domain.AuditEvent) error
@@ -44,6 +48,9 @@ type Repository interface {
 type Service struct{ repository Repository }
 
 func New(repository Repository) *Service { return &Service{repository: repository} }
+func (service *Service) RegisteredNodeHealth(ctx context.Context, ids []string) (map[string]json.RawMessage, error) {
+	return service.repository.RegisteredNodeHealth(ctx, ids)
+}
 func (service *Service) Get(ctx context.Context, nodeID string) (domain.NodeHealthSnapshot, error) {
 	return service.repository.GetNodeHealth(ctx, nodeID)
 }
@@ -72,7 +79,7 @@ func (service *Service) Report(ctx context.Context, nodeID string, report *xiran
 		if source == nil || !text(source.Name, 64) || !bounded(source.Message, 512) || seenSources[source.Name] || source.WindowSeconds < 0 || source.WindowSeconds > 86400 || source.Limit > MaxEvents || source.Limit < 0 {
 			return ErrInvalid
 		}
-		if source.Status != "available" && source.Status != "partial" && source.Status != "unavailable" && source.Status != "disabled" {
+		if source.Status != "available" && source.Status != "partial" && source.Status != "unavailable" && source.Status != "disabled" && !(source.Name == "ipmi" && source.Status == "not_applicable") {
 			return ErrInvalid
 		}
 		seenSources[source.Name] = true
@@ -201,4 +208,8 @@ func NewAction(nodeID, action string, actor domain.Principal) (domain.BMCAction,
 	}
 	id, err := newID()
 	return domain.BMCAction{ID: id, NodeID: nodeID, Action: action, Actor: actor.Subject, Status: "queued", CreatedAt: time.Now().UTC()}, err
+}
+
+func (service *Service) FleetRevisions() fleetrevision.Source {
+	return fleetrevision.From(service.repository)
 }

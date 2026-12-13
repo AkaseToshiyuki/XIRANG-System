@@ -20,9 +20,9 @@ XIRANG 将处理器、加速卡、存储和网络条件各异的 Linux 服务器
 管理的集群。用户可通过统一的网页界面接入节点、查看运行状态与网络拓扑、
 管理共享空间，并提交原生计算任务。
 
-当前源码版本：**1.4.1**。详见[版本说明](docs/user/RELEASE_NOTES.zh-CN.md)。
+当前源码版本：**1.7.0**。详见[版本说明](docs/user/RELEASE_NOTES.zh-CN.md)。
 
-**文献引用:** Haochen Yang. *XIRANG: Native Build-to-Placement Contracts for Heterogeneous Linux Clusters*. Preprint, 2026.
+[按角色使用](docs/user/FIELD_GUIDE.zh-CN.md) · [首次安装与升级](docs/user/LIFECYCLE.zh-CN.md) · [软件、批量作业与 MPI](docs/user/PARALLEL.zh-CN.md)
 
 ## 特点与优势
 
@@ -45,6 +45,8 @@ XIRANG 将处理器、加速卡、存储和网络条件各异的 Linux 服务器
 
 ## 安装
 
+请先按照[安装流程](docs/user/LIFECYCLE.zh-CN.md)准备验签文件。仅安装单个本地包时，也可使用独立核实的 SHA-256。
+
 克隆仓库后运行引导式安装程序：
 
 ```bash
@@ -60,7 +62,7 @@ cd XIRANG-System
 也可以安装已经下载到本机的预构建包：
 
 ```bash
-./install.sh --archive /path/to/xirang-1.4.1-linux-amd64.tar.gz
+./install.sh --archive /path/to/xirang-1.7.0-linux-amd64.tar.gz
 ```
 
 支持范围、端口、自动化参数和故障排查请参阅
@@ -82,12 +84,11 @@ https://控制节点IP:8899
 
 ## 从源代码构建
 
-开发者可使用以下命令构建和验证：
+请准备 `go.mod` 指定的 Go 工具链、Node.js 18 以上、npm、Python 3 和 GNU Make。
 
 ```bash
-make verify
-make web-install web-build
-make package-native VERSION=1.4.1
+make web-install
+make package-native VERSION=1.7.0
 ```
 
 公开双语手册位于 [`docs/user`](docs/user)。

@@ -9,6 +9,27 @@ export interface VersionInfo {
   architecture: string;
 }
 
+export interface LogRetention {
+  usedBytes: number;
+  limitBytes: number;
+}
+
+export interface StateArchive {
+  limitBytes: number;
+  spaceId?: string;
+  directory?: string;
+  effectiveSpaceId?: string;
+  retentionDays: number;
+  usedBytes: number;
+  fileBytes: number;
+  status: "ready" | "archiving" | "held" | "unconfigured" | "unavailable" | "unsupported";
+  message?: string;
+  lastRunAt?: string;
+  lastArchivedAt?: string;
+  lastBatchRecords?: number;
+  spaces: { id: string; name: string }[];
+}
+
 export interface TelemetryIntervalSettings {
   intervalSeconds: number;
   minimumSeconds: number;
@@ -54,6 +75,22 @@ export interface NativeArtifact {
 
 export interface Job {
   id: string;
+  kind?: "interactive";
+  interactive?: {
+    identity: InteractiveIdentity;
+    revision: number;
+    exclusiveCores?: number;
+    lease?: InteractiveResourceSet;
+    resize?: { id: string; revision: number; target: InteractiveResourceSet; requestedAt: string };
+    lastResize?: { id: string; revision: number; applied: boolean; reason?: string };
+    expiresAt: string;
+    sequence: number;
+    lastIntervalEnd?: string;
+    accountingGap?: boolean;
+    final?: boolean;
+    endRequestedBy?: "owner" | "administrator";
+    total: InteractiveCounters;
+  };
   ownerId: string;
   ownerName?: string;
   groupId?: string;
@@ -151,6 +188,48 @@ export interface Job {
   finishedAt?: string;
 }
 
+export interface InteractiveIdentity {
+  automatic?: boolean;
+  ownerId: string;
+  nodeId: string;
+  username: string;
+  uid: number;
+  gid: number;
+  revision: number;
+  enabled: boolean;
+}
+
+export interface InteractiveGPU { uuid: string; minor: number }
+export interface InteractiveResourceSet { resources: ResourceVector; cpus?: number[]; gpus?: InteractiveGPU[] }
+export interface InteractiveNUMADomain {
+  id: number;
+  cpus: string;
+  socket?: number;
+  distances?: Record<string, number>;
+  freeQuotaCores?: number;
+}
+export interface InteractiveResourceInventory {
+  version: number;
+  observedAt: string;
+  cores?: number[][];
+  gpus?: InteractiveGPU[];
+  storageOwners?: string[];
+  gpuNumaNodes?: Record<string, number>;
+  numaDomains?: InteractiveNUMADomain[];
+}
+export interface InteractiveWorkspace {
+ id: string; identity: InteractiveIdentity; limitBytes: number; activeJobId?: string;
+ bytes: number; peakBytes: number; usage: { sequence: number; lastIntervalEnd?: string; accountingGap?: boolean; total: InteractiveCounters };
+}
+
+export interface InteractiveCounters {
+  workspaceByteSeconds?: { whole: number; nanofraction: number };
+  cpuUsageMicros: number;
+  memoryByteSeconds: { whole: number; nanofraction: number };
+  gpuDeviceSeconds: { whole: number; nanofraction: number };
+  wallTimeNanos: number;
+}
+
 export interface JobTemplate {
   id: string;
   name: string;
@@ -200,6 +279,8 @@ export interface QueuePolicy {
   projectResourceQuota: ResourceVector;
   backfill: boolean;
   allowPreemption: boolean;
+  preemptionGroupIds?: string[];
+  maxGroupPriority?: number;
   preemptible: boolean;
   preemptionGraceSeconds?: number;
   maxPreemptionsPerJob?: number;
@@ -287,7 +368,27 @@ export interface ClusterJoinToken {
   secret: string;
 }
 
+export interface SoftwareRegistration {
+  application: string;
+  version: string;
+  path: string;
+  architecture: string;
+  runtimeNodeIds: string[];
+  runtimeRequirements?: Record<string, string>;
+  sha256?: string;
+}
+
+export interface Software extends Omit<SoftwareRegistration, "path"> {
+  id: string;
+  selector: string;
+  path?: string;
+  sha256: string;
+  registeredAt: string;
+  source: "build" | "registration";
+}
+
 export interface BuildWorker {
+  cpuPlacement?: CPUPlacement;
   id: string;
   architecture: string;
   toolchains: string[];
@@ -304,6 +405,7 @@ export interface BuildWorker {
 
 export interface NativeBuild {
   id: string;
+  registeredSoftware?: boolean;
   ownerId?: string;
   ownerName?: string;
   status: "running" | "canceling" | "succeeded" | "failed" | "canceled";
@@ -332,6 +434,7 @@ export interface NativeBuild {
   };
   workerId: string;
   logTail?: string;
+  logsObservedAt?: string;
   failure?: string;
   artifact?: {
     uri: string;
@@ -378,12 +481,14 @@ export interface AccessPrincipal {
 }
 
 export interface LocalUser {
+  email?: string;
+  emailVerified?: boolean;
   id: string;
   username: string;
   displayName?: string;
   role: string;
   groupIds?: string[];
-  status: "pending" | "active" | "rejected" | "disabled";
+  status: "pending" | "active" | "rejected" | "disabled" | "retired";
   createdAt: string;
   approvedAt?: string;
 }
@@ -433,11 +538,30 @@ export interface BackupManifest {
   files: Array<{ name: string; sha256: string; size: number }>;
 }
 
+export interface CPUPool {
+  logicalCPUs: number;
+  physicalCores: number;
+  freePhysicalCores: number;
+  smt: boolean;
+}
+
+export interface CPUPlacementWarning {
+  nodeId: string;
+  name: string;
+  freePhysicalCores: number;
+}
+
+export interface CPUPlacement { observedAt: string; interactive?: CPUPool; batch?: CPUPool; build?: CPUPool }
+
 export interface ClusterNode {
+  cpuPlacement?: CPUPlacement;
+  interactiveResources?: InteractiveResourceInventory;
   id: string;
   name: string;
+  displayName?: string;
   status: string;
   desiredStatus?: string;
+  maintenanceDrainRevision?: number;
   pendingModeCommandId?: string;
   pendingManagementCommandId?: string;
   desiredManagementPanel?: boolean;
@@ -484,6 +608,9 @@ export interface ClusterNode {
 }
 
 export interface SharedSpace {
+  primary?: boolean;
+  ownerGeneration?: string;
+  purpose?: "build";
   id: string;
   name: string;
   sourceNodeId: string;
@@ -499,8 +626,10 @@ export interface SharedSpace {
   totalBytes?: number;
   capacityObservedAt?: string;
   capacityError?: string;
+  directoryUsageObservedAt?: string;
   quotaBytes?: number;
-  quotaStatus?: "available" | "unlimited" | "enforced" | "unsupported" | "unknown";
+  quotaSharedWith?: string;
+  quotaStatus?: "available" | "unlimited" | "shared" | "enforced" | "unsupported" | "unknown";
   quotaEnforcedBytes?: number;
   quotaAllocatedBytes?: number;
   quotaError?: string;
@@ -508,10 +637,19 @@ export interface SharedSpace {
   updatedAt: string;
 }
 
+export interface SharedStorageSummary {
+  usedBytes?: number;
+  availableBytes?: number;
+  totalBytes?: number;
+  missingUsageSpaceIds?: string[];
+  missingBackingSpaceIds?: string[];
+}
+
 export interface SharedFile {
   path: string;
   name: string;
   directory: boolean;
+  executable?: boolean;
   sizeBytes: number;
   modifiedAt: string;
   owner: string;
@@ -557,6 +695,7 @@ export interface NodeResourceObservation {
   cpuTemperatureC?: number;
   cpuTemperatureAvailable: boolean;
   cpuTemperatureSource?: string;
+  cpuSensorTemperatures?: Record<string, number>;
   cpuTemperatureConfidence?: "high" | "medium" | "low";
   gpuTemperatureC?: number;
   gpuUtilizationPercent?: number;
@@ -595,6 +734,7 @@ export interface TopologyEdge {
   targetAddress?: string;
   capacityBits?: number;
   observedBits?: number;
+  counterObservedAt?: string;
   observedPacketsPerSecond?: number;
   droppedPacketsPerSecond?: number;
   errorPacketsPerSecond?: number;
@@ -724,7 +864,22 @@ export interface Alert {
   revision: number;
 }
 
+export type CurrencyCosts = Record<string, UsageCost>;
+
+export interface PersonalBill {
+  costsByCurrency?: CurrencyCosts;
+  dailyOnlyCurrency?: string;
+  date: string;
+  currency: string;
+  hours: Array<{ hour: string; currency?: string; costsByCurrency?: CurrencyCosts; cost: UsageCost }>;
+  dailyOnly?: UsageCost;
+  total: UsageCost;
+  accountingGap?: boolean;
+  timeSplitEstimated?: boolean;
+}
+
 export interface UsageCost {
+  sharedStorageCostMicros?: number;
   cpuCostMicros: number;
   memoryCostMicros: number;
   gpuCostMicros: number;
@@ -733,6 +888,11 @@ export interface UsageCost {
 }
 
 export interface DailyUsageCost {
+  currency?: string;
+  costsByCurrency?: CurrencyCosts;
+  sharedStorageGiBDays?: number;
+  sharedStorageMeteredSeconds?: number;
+  interactiveUsage?: InteractiveCounters;
   date: string;
   ownerId: string;
   ownerName?: string;
@@ -746,6 +906,14 @@ export interface DailyUsageCost {
 }
 
 export interface UsageSummary {
+  costsByCurrency?: CurrencyCosts;
+  sharedStorageGiBDays?: number;
+  sharedStorageMeteredSeconds?: number;
+  personalSharedUsage?: { bytes: number; observedAt: string };
+  storageMeasured?: boolean;
+  interactiveUsage?: InteractiveCounters;
+  accountingGap?: boolean;
+  timeSplitEstimated?: boolean;
   ownerId?: string;
   ownerName?: string;
   from: string;
@@ -819,3 +987,61 @@ export type HardwareSensor = { id: string; name: string; source: string; value: 
 export type NodeHealthSnapshot = { nodeId: string; observedAt: string; receivedAt: string; sources: Array<{ name: string; status: string; message?: string; windowSeconds?: number; limit?: number }>; sensors: HardwareSensor[]; chassisPower: string; identifySupported: boolean };
 export type SystemEvent = { id: string; nodeId: string; source: string; sourceRecordId?: string; kind: string; severity: string; message: string; component?: string; occurredAt?: string; receivedAt: string; actor?: string; relatedEventId?: string };
 export type BMCAction = { id: string; nodeId: string; action: string; actor: string; status: string; message?: string; createdAt: string; completedAt?: string };
+
+export type NodePowerAction = "reboot" | "poweroff";
+export type NodePowerRequest = { requestId: string; action: NodePowerAction; nodeIds: string[]; confirmed: true };
+export type NodePowerBatch = {
+  id: string; action: NodePowerAction; actor: string; createdAt: string; expiresAt: string;
+  targets: Array<{ nodeId: string; status: "pending" | "waiting" | "scheduled" | "failed" | "unknown" | "skipped"; message?: string; controller?: boolean }>;
+};
+
+export interface MailTemplate {
+  name?: string;
+  trigger?: string;
+  groupIds?: string[];
+  temperatureC?: number;
+  durationMinutes?: number;
+  freePercent?: number;
+  enabled: boolean;
+  subject: string;
+  body: string;
+}
+export interface MailSettings {
+  revision: number;
+  enabled: boolean;
+  host: string;
+  port: number;
+  tlsMode: "starttls" | "tls";
+  username: string;
+  hasPassword: boolean;
+  from: string;
+  adminEmail: string;
+  storageFreePercent: number;
+  templates: Record<string, MailTemplate>;
+  presets?: Record<string, MailTemplate>;
+  fields?: Record<string, string[]>;
+}
+
+export interface WebConsoleRelease {
+  id: string;
+  version: string;
+  commit: string;
+}
+
+export interface WebConsoleStatus {
+  enabled: boolean;
+  revision: number;
+  active: WebConsoleRelease;
+  previous?: WebConsoleRelease;
+  candidate?: WebConsoleRelease;
+  candidateStatus: "disabled" | "missing" | "invalid" | "incompatible" | "asset_conflict" | "active" | "retention_full" | "ready";
+}
+
+export type WebConsoleAction = "activate" | "rollback";
+
+export interface ClusterMaintenance {
+  active: boolean;
+  revision: number;
+  restoring: boolean;
+  progress?: { observedAt: string; jobs: number; builds: number; pendingNodes: string[]; issue?: string };
+}

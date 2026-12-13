@@ -20,18 +20,14 @@ func NewNodeEventBroker() *NodeEventBroker {
 func (broker *NodeEventBroker) Publish(node domain.Node) {
 	broker.mu.Lock()
 	defer broker.mu.Unlock()
-	for _, subscriber := range broker.subscribers {
+	for id, subscriber := range broker.subscribers {
 		select {
 		case subscriber <- node:
 		default:
-			select {
-			case <-subscriber:
-			default:
-			}
-			select {
-			case subscriber <- node:
-			default:
-			}
+			// A dropped deletion or update cannot be recovered from later deltas.
+			// End the stream so the client subscribes again and reads a snapshot.
+			delete(broker.subscribers, id)
+			close(subscriber)
 		}
 	}
 }
@@ -46,8 +42,10 @@ func (broker *NodeEventBroker) Subscribe(ctx context.Context) <-chan domain.Node
 	go func() {
 		<-ctx.Done()
 		broker.mu.Lock()
-		delete(broker.subscribers, id)
-		close(updates)
+		if _, open := broker.subscribers[id]; open {
+			delete(broker.subscribers, id)
+			close(updates)
+		}
 		broker.mu.Unlock()
 	}()
 	return updates

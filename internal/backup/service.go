@@ -92,12 +92,18 @@ func (service *Service) Create(ctx context.Context) (Manifest, error) {
 			return Manifest{}, err
 		}
 		path := filepath.Join(temporary, name)
-		file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
 		if err != nil {
 			return Manifest{}, err
 		}
 		hash := sha256.New()
-		err = service.sources[name].Snapshot(ctx, io.MultiWriter(file, hash))
+		if portable, ok := service.sources[name].(interface {
+			SnapshotToFile(context.Context, *os.File, io.Writer) error
+		}); ok {
+			err = portable.SnapshotToFile(ctx, file, hash)
+		} else {
+			err = service.sources[name].Snapshot(ctx, io.MultiWriter(file, hash))
+		}
 		syncErr := file.Sync()
 		closeErr := file.Close()
 		if err != nil {
@@ -145,6 +151,15 @@ func (service *Service) Create(ctx context.Context) (Manifest, error) {
 }
 
 func (service *Service) List(ctx context.Context) ([]Manifest, error) {
+	return service.list(ctx, true)
+}
+
+// Inventory lists available manifests and file sizes without reading database contents.
+func (service *Service) Inventory(ctx context.Context) ([]Manifest, error) {
+	return service.list(ctx, false)
+}
+
+func (service *Service) list(ctx context.Context, verify bool) ([]Manifest, error) {
 	entries, err := os.ReadDir(service.root)
 	if err != nil {
 		return nil, err
@@ -157,7 +172,7 @@ func (service *Service) List(ctx context.Context) ([]Manifest, error) {
 		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "backup-") {
 			continue
 		}
-		manifest, err := service.Verify(ctx, entry.Name())
+		manifest, err := service.inspect(ctx, entry.Name(), verify)
 		if err == nil {
 			manifests = append(manifests, manifest)
 		}
@@ -167,6 +182,10 @@ func (service *Service) List(ctx context.Context) ([]Manifest, error) {
 }
 
 func (service *Service) Verify(ctx context.Context, id string) (Manifest, error) {
+	return service.inspect(ctx, id, true)
+}
+
+func (service *Service) inspect(ctx context.Context, id string, verify bool) (Manifest, error) {
 	if filepath.Base(id) != id || !strings.HasPrefix(id, "backup-") {
 		return Manifest{}, ErrInvalid
 	}
@@ -195,6 +214,13 @@ func (service *Service) Verify(ctx context.Context, id string) (Manifest, error)
 		}
 		seen[record.Name] = struct{}{}
 		path := filepath.Join(directory, record.Name)
+		if !verify {
+			info, err := os.Lstat(path)
+			if err != nil || !info.Mode().IsRegular() || info.Size() != record.Size {
+				return Manifest{}, ErrInvalid
+			}
+			continue
+		}
 		file, err := os.Open(path)
 		if err != nil {
 			return Manifest{}, ErrInvalid

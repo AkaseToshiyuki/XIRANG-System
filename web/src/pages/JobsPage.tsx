@@ -1,10 +1,15 @@
-import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { cancelJob, createJobTemplate, deleteJobTemplate, getJobs, getJobTemplates, submitJobScript, updateJobTemplate, watchJobLogs } from "../api/client";
-import type { Job, JobStatus, JobTemplate } from "../api/contracts";
-import { formatBytes, formatCoreCount, relativeTime } from "../lib/format";
+import { JobEditor } from "../components/JobEditor";
+import "./Workflows.css";
+import { CPUSharingNotice } from "../components/CPUSharingNotice";
+import { LocalFileInput } from "../components/LocalFileInput";
+import { pollWhileVisible } from "../lib/telemetry-polling";
+import { FormEvent, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { cancelJob, createJobTemplate, deleteJobTemplate, getJobs, getJobTemplates, previewJobCPUSharing, submitJobScript, updateJobTemplate, watchJobLogs } from "../api/client";
+import type { CPUPlacementWarning, Job, JobStatus, JobTemplate } from "../api/contracts";
+import { formatBytes, formatCoreCount, relativeTime, shortID } from "../lib/format";
 import { usePreferences } from "../app/preferences";
 import { templateDescription, templateName } from "../app/builtinTemplates";
-import { emptyJobScriptDraft, parseJobScript, serializeJobScript, type JobScriptDraft } from "../lib/jobScript";
+import { emptyJobScriptDraft, parseJobScript, serializeJobScript, schedulingScript, type JobSeed, type JobScriptDraft } from "../lib/jobScript";
 
 const starterScriptZH = `XIRANG 1
 # 每行使用 key = value；arg 与 env.NAME 可以重复
@@ -25,6 +30,7 @@ cpu = 1
 memory = 1G
 timeout = 1h
 # device.nvidia.com/gpu = 1
+# device.amd.com/gpu = 1
 # workdir = work
 # env.OMP_NUM_THREADS = 1
 # arg = --input
@@ -49,6 +55,7 @@ cpu = 1
 memory = 1G
 timeout = 1h
 # device.nvidia.com/gpu = 1
+# device.amd.com/gpu = 1
 # workdir = work
 # env.OMP_NUM_THREADS = 1
 # arg = --input
@@ -56,14 +63,23 @@ timeout = 1h
 
 const emptyTemplate = { id: "", name: "", description: "", script: starterScriptEN, revision: 0 };
 
-export function JobsPage({ token, isAdmin }: { token: string; isAdmin: boolean }) {
-  const { language, refreshMs, t } = usePreferences();
+function newerJob(current: Job | undefined, incoming: Job): Job {
+  if (!current) return incoming;
+  if (isTerminal(current.status) && !isTerminal(incoming.status)) return current;
+  return Date.parse(current.updatedAt) > Date.parse(incoming.updatedAt) ? current : incoming;
+}
+
+export function JobsPage({ token, isAdmin, seed, onOpenSettings }: { seed?: JobSeed; token: string; isAdmin: boolean; onOpenSettings?: () => void }) {
+  const { language, polling, t } = usePreferences();
   const [jobs, setJobs] = useState<Job[]>([]);
   const [templates, setTemplates] = useState<JobTemplate[]>([]);
-  const [script, setScript] = useState(() => language === "zh" ? starterScriptZH : starterScriptEN);
-  const [scriptDraft, setScriptDraft] = useState<JobScriptDraft>(emptyJobScriptDraft);
-  const [rawScriptMode, setRawScriptMode] = useState(true);
-  const [showSubmit, setShowSubmit] = useState(false);
+  const [scriptDraft, setScriptDraft] = useState<JobScriptDraft>(() => ({ ...emptyJobScriptDraft, timeout: "1h", ...seed }));
+  const [rawScriptMode, setRawScriptMode] = useState(false);
+  const [raw, setScript] = useState("");
+  const script = useMemo(() => rawScriptMode ? raw : serializeJobScript(scriptDraft), [raw, rawScriptMode, scriptDraft]);
+  const [showSubmit, setShowSubmit] = useState(Boolean(seed));
+  const submission = useRef<{ script: string; requestId: string }>();
+  const [receipt, setReceipt] = useState<Job[]>([]);
   const [showTemplateManager, setShowTemplateManager] = useState(false);
   const [selectedTemplateID, setSelectedTemplateID] = useState("");
   const [templateDraft, setTemplateDraft] = useState(emptyTemplate);
@@ -75,25 +91,40 @@ export function JobsPage({ token, isAdmin }: { token: string; isAdmin: boolean }
   const [error, setError] = useState("");
   const [filter, setFilter] = useState<"all" | "active" | "finished">("all");
   const [logJobID, setLogJobID] = useState("");
+  const [detail, setDetail] = useState<Job>();
   const [logStreaming, setLogStreaming] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
+  const preview = useMemo(() => showSubmit ? schedulingScript(script) : "", [showSubmit, script]);
+  const [cpuPreview, setCPUPreview] = useState<{ script: string; token: string; items: CPUPlacementWarning[] }>();
+  useEffect(() => {
+    if (!preview) return;
+    async function refresh(signal: AbortSignal) {
+      try {
+        const items = await previewJobCPUSharing(preview, token, signal);
+        if (!signal.aborted) setCPUPreview({ script: preview, token, items });
+      } catch {
+        if (!signal.aborted) setCPUPreview(undefined);
+      }
+    }
+    return pollWhileVisible(refresh, polling, 300);
+  }, [preview, token, polling]);
 
   const load = useCallback(async (signal?: AbortSignal) => {
     try {
-      setJobs(await getJobs(token, 250, signal));
+      const items = await getJobs(token, 250, signal);
+      if (!signal?.aborted) setJobs(current => {
+        const previous = new Map(current.map(job => [job.id, job]));
+        return items.map(job => newerJob(previous.get(job.id), job));
+      });
     } catch (cause) {
       if (!signal?.aborted) setError(cause instanceof Error ? cause.message : t("无法读取作业", "Unable to load jobs"));
+      return false;
     } finally {
       if (!signal?.aborted) setLoading(false);
     }
   }, [token, t]);
 
-  useEffect(() => {
-    const controller = new AbortController();
-    void load(controller.signal);
-    const interval = window.setInterval(() => void load(controller.signal), refreshMs);
-    return () => { controller.abort(); window.clearInterval(interval); };
-  }, [load, refreshMs]);
+  useEffect(() => pollWhileVisible(load, polling), [load, polling]);
 
   const loadTemplates = useCallback(async (signal?: AbortSignal) => {
     try {
@@ -120,17 +151,20 @@ export function JobsPage({ token, isAdmin }: { token: string; isAdmin: boolean }
     succeeded: jobs.filter((job) => job.status === "succeeded").length,
     failed: jobs.filter((job) => job.status === "failed").length,
   }), [jobs]);
-  const logJob = jobs.find((job) => job.id === logJobID);
+  const logJob = detail?.id === logJobID ? detail : jobs.find((job) => job.id === logJobID);
   const selectedTemplate = templates.find((template) => template.id === selectedTemplateID);
 
   useEffect(() => {
+    setDetail(undefined);
     if (!logJobID) return;
     const controller = new AbortController();
     let retry: number | undefined;
     const connect = async () => {
       try {
         await watchJobLogs(logJobID, token, (updated) => {
-          setJobs((current) => current.map((item) => item.id === updated.id ? updated : item));
+          if (controller.signal.aborted || updated.id !== logJobID) return;
+          setDetail(current => newerJob(current, updated));
+          setJobs((current) => current.map((item) => item.id === updated.id ? newerJob(item, updated) : item));
         }, () => setLogStreaming(true), controller.signal);
       } catch { /* bounded reconnect */ }
       if (!controller.signal.aborted) {
@@ -144,11 +178,19 @@ export function JobsPage({ token, isAdmin }: { token: string; isAdmin: boolean }
 
   async function submit(event: FormEvent) {
     event.preventDefault();
+    if (submitting) return;
     setSubmitting(true);
     setError("");
     try {
-      const created = await submitJobScript(script, token);
-      setJobs((current) => [...created, ...current]);
+      if (submission.current?.script !== script) submission.current = { script, requestId: crypto.randomUUID() };
+      const created = await submitJobScript(script, token, submission.current.requestId);
+      submission.current = undefined;
+      setReceipt(created);
+      setJobs(current => {
+        const byId = new Map(current.map(job => [job.id, job]));
+        const ids = new Set(created.map(job => job.id));
+        return [...created.map(job => newerJob(byId.get(job.id), job)), ...current.filter(job => !ids.has(job.id))];
+      });
       setShowSubmit(false);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : t("作业脚本提交失败", "Job script submission failed"));
@@ -168,25 +210,25 @@ export function JobsPage({ token, isAdmin }: { token: string; isAdmin: boolean }
     setShowSubmit(true);
   }
 
-  async function cancel(job: Job) {
-    if (!window.confirm(t(`取消作业 ${job.id}？运行中的进程会先收到 SIGTERM。`, `Cancel job ${job.id}? Running processes receive SIGTERM first.`))) return;
+  const cancel = useCallback(async (job: Job) => {
+    if (!window.confirm(job.kind === "interactive" ? t("结束此计算任务及其全部后台进程？", "End this compute workload and all its background processes?") : t(`取消作业 ${job.id}？运行中的进程会先收到 SIGTERM。`, `Cancel job ${job.id}? Running processes receive SIGTERM first.`))) return;
     setCancelingID(job.id);
     setError("");
     try {
       const updated = await cancelJob(job.id, token);
-      setJobs((current) => current.map((item) => item.id === updated.id ? updated : item));
+      setJobs((current) => current.map((item) => item.id === updated.id ? newerJob(item, updated) : item));
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : t("取消作业失败", "Unable to cancel job"));
     } finally {
       setCancelingID("");
     }
-  }
+  }, [t, token]);
 
   function useTemplate() {
     if (!selectedTemplate) return;
     try {
       const draft = parseJobScript(selectedTemplate.script);
-      setScriptDraft(draft); setScript(serializeJobScript(draft)); setRawScriptMode(false);
+      setScriptDraft(draft); setRawScriptMode(false);
       setError("");
     } catch (cause) {
       setScript(selectedTemplate.script); setRawScriptMode(true);
@@ -195,15 +237,12 @@ export function JobsPage({ token, isAdmin }: { token: string; isAdmin: boolean }
     setShowSubmit(true);
   }
 
-  function updateScriptField(key: keyof JobScriptDraft, value: string) {
-    setScriptDraft((current) => { const next = { ...current, [key]: value }; setScript(serializeJobScript(next)); return next; });
-  }
-
   function toggleRawScript(checked: boolean) {
     if (!checked) {
-      try { const draft = parseJobScript(script); setScriptDraft(draft); setScript(serializeJobScript(draft)); }
+      try { setScriptDraft(parseJobScript(script)); }
       catch (cause) { setError(cause instanceof Error ? cause.message : t("脚本无法结构化解析", "Script cannot be parsed into fields")); return; }
     }
+    if (checked) setScript(script);
     setRawScriptMode(checked); setError("");
   }
 
@@ -211,7 +250,7 @@ export function JobsPage({ token, isAdmin }: { token: string; isAdmin: boolean }
     setTemplateDraft(template ? {
       id: template.id, name: template.name, description: template.description ?? "",
       script: template.script, revision: template.revision,
-    } : { ...emptyTemplate, script });
+    } : { ...emptyTemplate, script: showSubmit ? script : language === "zh" ? starterScriptZH : starterScriptEN });
     setShowTemplateManager(true);
     setError("");
   }
@@ -266,15 +305,16 @@ export function JobsPage({ token, isAdmin }: { token: string; isAdmin: boolean }
     <header className="page-header jobs-header">
       <div><h1>{t("作业调度", "Job scheduling")}</h1></div>
       <div className="jobs-header-actions">
-        <input ref={fileInput} type="file" accept=".xirang,text/plain" hidden onChange={(event) => void loadFile(event.target.files?.[0])} />
+        <LocalFileInput ref={fileInput} accept=".xirang,text/plain" onFiles={([file]) => void loadFile(file)} />
+        {onOpenSettings && <button className="secondary-button" type="button" onClick={onOpenSettings}>{t("高级设置", "Advanced settings")}</button>}
         {isAdmin && <button className="secondary-button" type="button" onClick={() => showTemplateManager ? setShowTemplateManager(false) : editTemplate()}>{t("模板管理", "Manage templates")}</button>}
         <button className="secondary-button" type="button" onClick={() => fileInput.current?.click()}>{t("打开脚本", "Open script")}</button>
-        <button className="primary-button jobs-new" type="button" onClick={() => setShowSubmit((value) => !value)}>{showSubmit ? t("关闭编辑器", "Close editor") : t("提交任务脚本", "Submit job script")}<span>{showSubmit ? "×" : "+"}</span></button>
+        <button className="primary-button jobs-new" type="button" onClick={() => setShowSubmit((value) => !value)}>{showSubmit ? t("关闭编辑器", "Close editor") : t("新建作业", "New job")}<span>{showSubmit ? "×" : "+"}</span></button>
       </div>
     </header>
 
     <section className="job-template-picker" aria-labelledby="job-template-title">
-      <div><h2 id="job-template-title">{t("从管理员模板开始", "Start from an administrator template")}</h2><p>{(selectedTemplate && templateDescription(selectedTemplate, language)) || (templatesLoading ? t("正在读取模板…", "Loading templates…") : templates.length ? t("选择模板后载入编辑器，提交前仍可修改所有字段。", "Load a template into the editor; every field remains editable before submission.") : t("管理员尚未发布任务模板，仍可打开或直接编辑脚本。", "No template has been published; you can still open or edit a script directly."))}</p></div>
+      <div><h2 id="job-template-title">{t("任务模板", "Job templates")}</h2><p>{(selectedTemplate && templateDescription(selectedTemplate, language)) || (templatesLoading ? t("正在读取模板…", "Loading templates…") : templates.length ? t("选择模板后载入编辑器，提交前仍可修改所有字段。", "Load a template into the editor; every field remains editable before submission.") : t("管理员尚未发布任务模板，仍可打开或直接编辑脚本。", "No template has been published; you can still open or edit a script directly."))}</p></div>
       <label><span>{t("任务模板", "Job template")}</span><select value={selectedTemplateID} disabled={!templates.length} onChange={(event) => setSelectedTemplateID(event.target.value)}><option value="">{templates.length ? t("请选择", "Select") : t("暂无模板", "No templates")}</option>{templates.map((template) => <option value={template.id} key={template.id}>{templateName(template, language)}</option>)}</select></label>
       <button className="primary-button" type="button" disabled={!selectedTemplate} onClick={useTemplate}>{t("载入并编辑", "Load and edit")}<span aria-hidden="true">→</span></button>
     </section>
@@ -295,6 +335,21 @@ export function JobsPage({ token, isAdmin }: { token: string; isAdmin: boolean }
       </form>
     </section>}
 
+    {showSubmit && <form className="job-submit-panel job-script-panel" onSubmit={submit}>
+      <header><h2>{rawScriptMode ? t("任务脚本", "Job script") : t("新建作业", "New job")}</h2>
+        <label className="raw-script-toggle"><input type="checkbox" checked={rawScriptMode} onChange={(event) => toggleRawScript(event.target.checked)} /><span>{t("编辑原始脚本", "Edit raw script")}</span></label>
+      </header>
+      {rawScriptMode ? <textarea className="job-script-editor" spellCheck={false} value={script} onChange={event => setScript(event.target.value)} aria-label={t("XIRANG 任务脚本", "XIRANG job script")} /> :
+        <JobEditor token={token} isAdmin={isAdmin} draft={scriptDraft} onChange={setScriptDraft} />}
+      {cpuPreview?.script === preview && cpuPreview.token === token && <CPUSharingNotice items={cpuPreview.items} />}
+      <div className="job-submit-actions"><span>{t("共享输入和输出请使用管理员配置的集群共享路径。", "Use administrator-configured cluster shared paths for shared input and output.")}</span><button className="primary-button" disabled={submitting} type="submit">{submitting ? t("正在校验并提交…", "Validating and submitting…") : t("校验并加入队列", "Validate and queue")}<span aria-hidden="true">→</span></button></div>
+    </form>}
+
+    {error && <p className="error-banner" role="alert">{error}</p>}
+    {!showSubmit && receipt.length > 0 && <details className="job-receipt">
+      <summary>{t(`提交回执 · ${receipt.length} 个作业`, `Submission receipt · ${receipt.length} jobs`)} {receipt[0].arrayId}</summary>
+      {receipt.map(job => <div key={job.id}>{job.arrayId && <b>[{job.arrayIndex}] </b>}<code>{job.id}</code> · {job.task.workingDirectory}</div>)}
+    </details>}
     <div className="job-summary">
       <div><span>{t("队列等待", "Queued")}</span><strong>{counts.queued}</strong><small>{t("等待可用节点", "Waiting for available nodes")}</small></div>
       <div className="job-summary--active"><span>{t("已分配 / 运行", "Assigned / running")}</span><strong>{counts.running}</strong><small>{t("可查看实时日志", "Live logs available")}</small></div>
@@ -302,54 +357,54 @@ export function JobsPage({ token, isAdmin }: { token: string; isAdmin: boolean }
       <div className={counts.failed ? "job-summary--failed" : ""}><span>{t("执行失败", "Failed")}</span><strong>{counts.failed}</strong><small>{t("打开日志检查原因", "Open logs to inspect the cause")}</small></div>
     </div>
 
-    {showSubmit && <form className="job-submit-panel job-script-panel" onSubmit={submit}>
-      <header><div><h2>{t("任务脚本", "Job script")}</h2></div><p>{t("声明编译产物、架构、资源、环境变量与参数；服务端会逐行校验后再加入队列。", "Declare the compiled output, architecture, resources, environment and arguments. The server validates every line before queueing.")}</p></header>
-      {rawScriptMode ? <textarea className="job-script-editor" spellCheck={false} value={script} onChange={(event) => setScript(event.target.value)} aria-label={t("XIRANG 任务脚本", "XIRANG job script")} /> : <div className="job-structured-editor">
-        <fieldset><legend>{t("调度参数", "Scheduling")}</legend><JobField label={t("项目", "Project")} value={scriptDraft.project} set={(value) => updateScriptField("project", value)} /><JobField label={t("队列", "Queue")} value={scriptDraft.queue} set={(value) => updateScriptField("queue", value)} /><JobField label={t("优先级", "Priority")} value={scriptDraft.priority} set={(value) => updateScriptField("priority", value)} type="number" /><JobField label={t("最大尝试次数", "Maximum attempts")} value={scriptDraft.attempts} set={(value) => updateScriptField("attempts", value)} type="number" /><JobField label={t("任务数组（可选）", "Job array (optional)")} value={scriptDraft.array} set={(value) => updateScriptField("array", value)} /><JobArea label={t("依赖任务（每行一个）", "Dependencies (one per line)")} value={scriptDraft.dependencies} set={(value) => updateScriptField("dependencies", value)} /></fieldset>
-        <fieldset><legend>{t("编译产物", "Compiled output")}</legend><JobField label={t("应用名（自动选择节点构建变体）", "Application (selects the node build variant)")} value={scriptDraft.application} set={(value) => updateScriptField("application", value)} />{!scriptDraft.application && <><JobField label="URI" value={scriptDraft.artifact} set={(value) => updateScriptField("artifact", value)} /><JobField label="SHA-256" value={scriptDraft.sha256} set={(value) => updateScriptField("sha256", value)} /><label><span>{t("架构", "Architecture")}</span><select value={scriptDraft.architecture} onChange={(event) => updateScriptField("architecture", event.target.value)}><option value="amd64">amd64</option><option value="arm64">arm64</option><option value="riscv64">riscv64</option><option value="ppc64le">ppc64le</option></select></label><JobField label="ABI" value={scriptDraft.abi} set={(value) => updateScriptField("abi", value)} /><JobField label={t("入口程序", "Entrypoint")} value={scriptDraft.entrypoint} set={(value) => updateScriptField("entrypoint", value)} /></>}</fieldset>
-        <fieldset><legend>{t("资源与并行", "Resources and parallelism")}</legend><JobField label={t("逻辑 CPU 核心数", "Logical CPU cores")} value={scriptDraft.cpu} set={(value) => updateScriptField("cpu", value)} type="number" /><JobField label={t("内存（如 4G）", "Memory (for example 4G)")} value={scriptDraft.memory} set={(value) => updateScriptField("memory", value)} /><JobField label={t("超时", "Timeout")} value={scriptDraft.timeout} set={(value) => updateScriptField("timeout", value)} /><JobField label={t("节点数", "Nodes")} value={scriptDraft.nodes} set={(value) => updateScriptField("nodes", value)} type="number" /><JobField label={t("每节点任务数", "Tasks per node")} value={scriptDraft.tasksPerNode} set={(value) => updateScriptField("tasksPerNode", value)} type="number" /><label><span>{t("启动器", "Launcher")}</span><select value={scriptDraft.launcher} onChange={(event) => updateScriptField("launcher", event.target.value)}><option value="native">native</option><option value="openmpi">Open MPI</option><option value="mpich">MPICH</option><option value="intelmpi">Intel MPI</option></select></label><JobArea label={t("设备（名称=数量）", "Devices (name=quantity)")} value={scriptDraft.devices} set={(value) => updateScriptField("devices", value)} /></fieldset>
-        <fieldset><legend>{t("运行参数", "Runtime")}</legend><JobField label={t("工作目录", "Working directory")} value={scriptDraft.workdir} set={(value) => updateScriptField("workdir", value)} /><JobArea label={t("环境变量（名称=值）", "Environment (name=value)")} value={scriptDraft.environment} set={(value) => updateScriptField("environment", value)} /><JobArea label={t("命令参数（每行一个）", "Arguments (one per line)")} value={scriptDraft.arguments} set={(value) => updateScriptField("arguments", value)} /></fieldset>
-        <fieldset><legend>{t("批量清单", "Batch manifest")}</legend><JobField label={t("共享空间 ID", "Shared space ID")} value={scriptDraft.batchSpace} set={(value) => updateScriptField("batchSpace", value)} /><JobField label={t("清单文件相对路径", "Manifest relative path")} value={scriptDraft.batchFile} set={(value) => updateScriptField("batchFile", value)} /><JobField label={t("每项前置参数（如 -s）", "Per-item argument (for example -s)")} value={scriptDraft.batchArg} set={(value) => updateScriptField("batchArg", value)} /><JobField label={t("并行节点上限", "Maximum parallel nodes")} value={scriptDraft.batchNodes} set={(value) => updateScriptField("batchNodes", value)} type="number" /></fieldset>
-      </div>}
-      <label className="raw-script-toggle"><input type="checkbox" checked={rawScriptMode} onChange={(event) => toggleRawScript(event.target.checked)} /><span>{t("显示并直接编辑原始模板脚本", "Show and directly edit the raw template script")}</span></label>
-      <div className="job-submit-actions"><span>{t("共享输入和输出请使用管理员配置的集群共享路径。", "Use administrator-configured cluster shared paths for shared input and output.")}</span><button className="primary-button" disabled={submitting} type="submit">{submitting ? t("正在校验并提交…", "Validating and submitting…") : t("校验并加入队列", "Validate and queue")}<span aria-hidden="true">→</span></button></div>
-    </form>}
-
-    {error && <p className="error-banner" role="alert">{error}</p>}
-    <div className="job-toolbar"><div>{(["all", "active", "finished"] as const).map((item) => <button className={filter === item ? "active" : ""} type="button" key={item} onClick={() => setFilter(item)}>{t(({ all: "全部", active: "活动中", finished: "已完成" })[item], ({ all: "All", active: "Active", finished: "Finished" })[item])}</button>)}</div><span>{t(`每 ${refreshMs / 1000} 秒刷新 · ${jobs.length} 个作业`, `Refresh every ${refreshMs / 1000}s · ${jobs.length} jobs`)}</span></div>
+    <div className="job-toolbar"><div>{(["all", "active", "finished"] as const).map((item) => <button className={filter === item ? "active" : ""} type="button" key={item} onClick={() => setFilter(item)}>{t(({ all: "全部", active: "活动中", finished: "已完成" })[item], ({ all: "All", active: "Active", finished: "Finished" })[item])}</button>)}</div><span>{t(`${jobs.length} 个作业`, `${jobs.length} jobs`)}</span></div>
     {logJob && <article className="job-log-panel">
-      <header><div><h2>{t(`${shortID(logJob.id)} 的日志`, `Logs for ${shortID(logJob.id)}`)}</h2></div><div><span className={logStreaming ? "job-log-live" : ""}>{logStreaming ? t("实时流已连接", "Live stream connected") : t("正在重新连接", "Reconnecting")}</span>{logJob.logsTruncated && <span>{t("每个输出流保留最后 64 KiB", "Last 64 KiB retained per stream")}</span>}<button type="button" onClick={() => setLogJobID("")}>{t("关闭", "Close")}</button></div></header>
-      <div>{logJob.reason && <LogStream title="system" content={logJob.reason} empty={t("该流没有输出", "No output in this stream")} />}<LogStream title="stdout" content={logJob.stdoutTail} empty={t("该流没有输出", "No output in this stream")} /><LogStream title="stderr" content={logJob.stderrTail} empty={t("该流没有输出", "No output in this stream")} />{logJob.allocation && <section className="allocation-log-members"><h3>{t("分配成员", "Allocation members")}</h3><div>{logJob.allocation.members.map((member) => <article key={member.assignmentId}><header><strong>{shortID(member.nodeId)}</strong><span>rank {rankRange(member.rankStart, member.rankCount)} · {member.state || t("准备中", "Preparing")}</span></header>{member.reason && <p>{member.reason}</p>}{member.stdoutTail && <pre>{member.stdoutTail}</pre>}{member.stderrTail && <pre>{member.stderrTail}</pre>}</article>)}</div></section>}</div>
+      <header><div><h2>{t(`${shortID(logJob.id, 22)} 的日志`, `Logs for ${shortID(logJob.id, 22)}`)}</h2></div><div><span className={logStreaming ? "job-log-live" : ""}>{logStreaming ? t("实时流已连接", "Live stream connected") : t("正在重新连接", "Reconnecting")}</span>{logJob.logsTruncated && <span>{t("每个输出流保留最后 64 KiB", "Last 64 KiB retained per stream")}</span>}<button type="button" onClick={() => setLogJobID("")}>{t("关闭", "Close")}</button></div></header>
+      <div>{logJob.reason && <LogStream title="system" content={logJob.reason} empty={t("该流没有输出", "No output in this stream")} />}<LogStream title="stdout" content={logJob.stdoutTail} empty={t("该流没有输出", "No output in this stream")} /><LogStream title="stderr" content={logJob.stderrTail} empty={t("该流没有输出", "No output in this stream")} />{logJob.allocation && <section className="allocation-log-members"><h3>{t("分配成员", "Allocation members")}</h3><div>{logJob.allocation.members.map((member) => <article key={member.assignmentId}><header><strong>{shortID(member.nodeId, 22)}</strong><span>rank {rankRange(member.rankStart, member.rankCount)} · {member.state || t("准备中", "Preparing")}</span></header>{member.reason && <p>{member.reason}</p>}{member.stdoutTail && <pre>{member.stdoutTail}</pre>}{member.stderrTail && <pre>{member.stderrTail}</pre>}</article>)}</div></section>}</div>
     </article>}
     <div className="jobs-table">
       <div className="jobs-row jobs-row--header"><span>{t("作业 / 项目", "Job / project")}</span><span>{t("用户", "User")}</span><span>{t("状态", "Status")}</span><span>{t("队列 / 优先级", "Queue / priority")}</span><span>{t("目标资源", "Target resources")}</span><span>{t("节点 / 尝试", "Node / attempt")}</span><span>{t("更新时间", "Updated")}</span></div>
-      {visible.map((job) => <div className="jobs-row" key={job.id}>
-        <span><strong title={job.id}>{shortID(job.id)}</strong><small>{job.projectId} · {job.task.application || job.task.artifact.entrypoint}{job.arrayId ? ` · [${job.arrayIndex}]` : ""}</small></span>
-        <span><strong title={job.ownerName || job.ownerId}>{job.ownerName || shortID(job.ownerId)}</strong><small title={job.ownerId}>{job.ownerId ? shortID(job.ownerId) : "—"}</small></span>
-        <span><b className={`job-status job-status--${job.status}`}><i />{statusLabel(job.status, t)}</b>{job.blockReason ? <small title={blockReasonDetails(job)}>{blockReasonLabel(job.blockReason.code, t)}</small> : job.reason && <small title={job.reason}>{job.reason}</small>}</span>
-        <span><strong>{job.queue}</strong><small>{t("优先级", "Priority")} {job.priority >= 0 ? `+${job.priority}` : job.priority}</small></span>
-        <span><strong>{formatCoreCount(job.task.resources.milliCpu)} {t("逻辑核心", "logical cores")}{requestedGPUs(job) > 0 ? ` · GPU ${requestedGPUs(job)}` : ""}</strong><small>{job.allocation ? t("每节点 · ", "per node · ") : ""}{formatBytes(job.task.resources.memoryBytes)} · {job.task.placement?.requiredArchitecture || job.task.artifact.architecture || t("多构建变体", "multi-variant")}</small></span>
-        <span><strong title={job.allocation?.members.map((member) => member.nodeId).join("\n") || job.nodeId}>{job.allocation ? t(`${job.allocation.members.length} 节点 · ${job.allocation.worldSize} ranks`, `${job.allocation.members.length} nodes · ${job.allocation.worldSize} ranks`) : job.nodeId ? shortID(job.nodeId) : t("等待节点", "Waiting for node")}</strong><small>{job.allocation ? `${job.allocation.launcher} · ${job.allocation.state}` : t(`第 ${job.attempt} / ${job.maxAttempts} 次`, `Attempt ${job.attempt} / ${job.maxAttempts}`)}</small></span>
-        <span className="job-time"><strong>{relativeTime(job.updatedAt)}</strong><small>{new Date(job.updatedAt).toLocaleString()}</small>{hasLogViewer(job) && <button className="job-log-button" type="button" onClick={() => setLogJobID(job.id)}>{t("查看日志", "View logs")}</button>}{canCancel(job.status) && <button className="danger-button" type="button" disabled={cancelingID === job.id} onClick={() => void cancel(job)}>{cancelingID === job.id ? t("取消中…", "Canceling…") : t("取消作业", "Cancel job")}</button>}</span>
-      </div>)}
-      {!loading && visible.length === 0 && <div className="table-empty"><strong>{jobs.length ? t("当前筛选没有作业", "No jobs match this filter") : t("调度队列为空", "Scheduling queue is empty")}</strong><span>{t("使用 XIRANG 任务脚本提交新作业。", "Submit a new job with a XIRANG job script.")}</span></div>}
+      {visible.map(job => <JobRow key={job.id} job={job} canceling={cancelingID === job.id} onCancel={cancel} onViewLogs={setLogJobID} />)}
+      {!loading && visible.length === 0 && <div className="table-empty"><strong>{jobs.length ? t("当前筛选没有作业", "No jobs match this filter") : t("调度队列为空", "Scheduling queue is empty")}</strong><span>{t("新建作业或载入模板。", "Create a job or load a template.")}</span></div>}
       {loading && jobs.length === 0 && <div className="table-loading"><span /><span /><span /></div>}
     </div>
   </section>;
 }
 
+const JobRow = memo(function JobRow({ job, canceling, onCancel, onViewLogs }: {
+  job: Job; canceling: boolean; onCancel: (job: Job) => Promise<void>; onViewLogs: (id: string) => void;
+}) {
+  const { t } = usePreferences();
+  const gpus = requestedGPUs(job);
+  return <div className="jobs-row">
+    <span><strong title={job.id}>{shortID(job.id, 22)}</strong><small>{job.projectId} · {job.kind === "interactive" ? t("交互计算", "Interactive compute") : job.task.application || job.task.artifact.entrypoint}{job.arrayId ? ` · [${job.arrayIndex}]` : ""}</small></span>
+    <span><strong title={job.ownerName || job.ownerId}>{job.ownerName || (job.ownerId ? shortID(job.ownerId, 22) : "—")}</strong><small title={job.ownerId}>{job.ownerId ? shortID(job.ownerId, 22) : "—"}</small></span>
+    <span><JobStatusBadge job={job} />{job.blockReason ? <small title={blockReasonDetails(job)}>{blockReasonLabel(job.blockReason.code, t)}</small> : job.reason && <small title={job.reason}>{job.reason}</small>}</span>
+    <span><strong>{job.queue}</strong><small>{t("优先级", "Priority")} {job.priority >= 0 ? `+${job.priority}` : job.priority}</small></span>
+    <span><strong>{formatCoreCount(job.task.resources.milliCpu)} {t("逻辑核心", "logical cores")}{gpus > 0 ? ` · GPU ${gpus}` : ""}</strong><small>{job.allocation ? t("每节点 · ", "per node · ") : ""}{formatBytes(job.task.resources.memoryBytes)} · {job.kind === "interactive" ? job.interactive?.identity.username : job.task.placement?.requiredArchitecture || job.task.artifact.architecture || t("多构建变体", "multi-variant")}</small></span>
+    <span><strong title={job.allocation?.members.map((member) => member.nodeId).join("\n") || job.nodeId}>{job.allocation ? t(`${job.allocation.members.length} 节点 · ${job.allocation.worldSize} ranks`, `${job.allocation.members.length} nodes · ${job.allocation.worldSize} ranks`) : job.nodeId ? shortID(job.nodeId, 22) : t("等待节点", "Waiting for node")}</strong><small>{job.allocation ? `${job.allocation.launcher} · ${job.allocation.state}` : t(`第 ${job.attempt} / ${job.maxAttempts} 次`, `Attempt ${job.attempt} / ${job.maxAttempts}`)}</small></span>
+    <span className="job-time"><strong>{relativeTime(job.updatedAt)}</strong><small>{new Date(job.updatedAt).toLocaleString()}</small>{hasLogViewer(job) && <button className="job-log-button" type="button" onClick={() => onViewLogs(job.id)}>{t("查看日志", "View logs")}</button>}{canCancel(job.status) && <button className="danger-button" type="button" disabled={canceling} onClick={() => void onCancel(job)}>{canceling ? t("取消中…", "Canceling…") : t("取消作业", "Cancel job")}</button>}</span>
+  </div>;
+});
+
 function LogStream({ title, content, empty }: { title: string; content?: string; empty: string }) {
   return <section><h3>{title}</h3><pre>{content || empty}</pre></section>;
 }
 
-function JobField({ label, value, set, type = "text" }: { label: string; value: string; set: (value: string) => void; type?: string }) { return <label><span>{label}</span><input type={type} value={value} onChange={(event) => set(event.target.value)} /></label>; }
-function JobArea({ label, value, set }: { label: string; value: string; set: (value: string) => void }) { return <label><span>{label}</span><textarea value={value} onChange={(event) => set(event.target.value)} /></label>; }
 
 function isTerminal(status: JobStatus) { return status === "succeeded" || status === "failed" || status === "canceled"; }
 function canCancel(status: JobStatus) { return status === "queued" || status === "assigned" || status === "running" || status === "suspended" || status === "orphaned"; }
-function hasLogViewer(job: Job) { return Boolean(job.reason || job.stdoutTail || job.stderrTail || job.nodeId || isTerminal(job.status)); }
+function hasLogViewer(job: Job) { return job.kind !== "interactive" && Boolean(job.reason || job.stdoutTail || job.stderrTail || job.nodeId || isTerminal(job.status)); }
+function JobStatusBadge({ job }: { job: Job }) {
+  const { t } = usePreferences();
+  const ownerEnded = job.interactive?.endRequestedBy === "owner";
+  const reclaimed = job.interactive?.final && (job.status === "succeeded" || (job.status === "canceled" && ownerEnded));
+  let label = statusLabel(job.status, t);
+  if (reclaimed) label = t("已回收", "Reclaimed");
+  else if (ownerEnded && job.status === "canceling") label = t("回收中", "Reclaiming");
+  return <b className={`job-status job-status--${reclaimed ? "reclaimed" : job.status}`}><i />{label}</b>;
+}
 function statusLabel(status: JobStatus, t: (zh: string, en: string) => string) { return t(({ pending: "准备中", queued: "排队", assigned: "已分配", running: "运行中", suspended: "已挂起", canceling: "取消中", orphaned: "等待节点对账", succeeded: "成功", failed: "失败", canceled: "已取消" })[status], ({ pending: "Preparing", queued: "Queued", assigned: "Assigned", running: "Running", suspended: "Suspended", canceling: "Canceling", orphaned: "Awaiting reconciliation", succeeded: "Succeeded", failed: "Failed", canceled: "Canceled" })[status]); }
-function shortID(value: string) { return value.length > 22 ? `${value.slice(0, 19)}…` : value; }
 function requestedGPUs(job: Job): number {
   return Object.entries(job.task.resources.devices ?? {}).reduce((total, [name, quantity]) => {
     const resource = name.toLowerCase();
@@ -368,6 +423,7 @@ function blockReasonLabel(code: string, t: (zh: string, en: string) => string) {
     case "queue_resource_quota": return t("队列资源额度不足", "Queue resource quota exhausted");
     case "project_resource_quota": return t("项目资源额度不足", "Project resource quota exhausted");
     case "wall_time_policy": return t("运行时长不符合队列策略", "Wall time exceeds queue policy");
+    case "preemption_forbidden": return t("当前凭据或用户组无权抢占此队列的资源", "Current credentials or group cannot preempt in this queue");
     case "preemption_wait": return t("等待被抢占任务退出", "Waiting for preempted jobs");
     case "no_nodes": return t("集群中没有节点", "No enrolled nodes");
     case "no_ready_compute_node": return t("没有就绪的计算节点", "No ready compute node");

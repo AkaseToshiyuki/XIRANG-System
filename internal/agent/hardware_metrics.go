@@ -5,9 +5,11 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"github.com/xirang-grid/xirang/internal/domain"
 )
 
-func collectHardwareMetrics(hwmonRoot, drmRoot string) (float64, float64, float64, bool, bool, []AcceleratorObservation) {
+func collectHardwareMetrics(hwmonRoot, drmRoot string) (CPUTemperatureReading, float64, float64, bool, bool, []AcceleratorObservation) {
 	cpuTemperature := collectCPUTemperature(hwmonRoot)
 	accelerators := make([]AcceleratorObservation, 0)
 	seenPCI := map[string]bool{}
@@ -19,7 +21,19 @@ func collectHardwareMetrics(hwmonRoot, drmRoot string) (float64, float64, float6
 		})
 		seenPCI[gpu.PCIAddress] = true
 	}
-	cardPaths, _ := filepath.Glob(filepath.Join(drmRoot, "card*", "device"))
+	entries, _ := os.ReadDir(drmRoot)
+	var cardPaths []string
+	for _, prefix := range []string{"card", "renderD"} {
+		for _, entry := range entries {
+			index, ok := strings.CutPrefix(entry.Name(), prefix)
+			if !ok {
+				continue
+			}
+			if _, err := strconv.ParseUint(index, 10, 16); err == nil {
+				cardPaths = append(cardPaths, filepath.Join(drmRoot, entry.Name(), "device"))
+			}
+		}
+	}
 	for _, devicePath := range cardPaths {
 		resolved, err := filepath.EvalSymlinks(devicePath)
 		if err != nil {
@@ -30,16 +44,26 @@ func collectHardwareMetrics(hwmonRoot, drmRoot string) (float64, float64, float6
 			continue
 		}
 		vendorID := strings.TrimSpace(readText(filepath.Join(devicePath, "vendor")))
-		vendor := map[string]string{"0x1002": "amd", "0x10de": "nvidia", "0x8086": "intel"}[vendorID]
+		vendor := drmGPUVendor(devicePath, vendorID)
 		if vendor == "" {
 			continue
 		}
 		utilizationText := strings.TrimSpace(readText(filepath.Join(devicePath, "gpu_busy_percent")))
 		utilization, utilizationErr := strconv.ParseFloat(utilizationText, 64)
+		available := utilizationErr == nil && utilization >= 0 && utilization <= 100
+		if !available {
+			utilization = 0
+		}
+		seenPCI[pciAddress] = true
+		var used, total uint64
+		if vendor == "amd" {
+			used, _ = strconv.ParseUint(strings.TrimSpace(readText(filepath.Join(devicePath, "mem_info_vram_used"))), 10, 64)
+			total, _ = strconv.ParseUint(strings.TrimSpace(readText(filepath.Join(devicePath, "mem_info_vram_total"))), 10, 64)
+		}
 		temperature := collectDeviceTemperature(filepath.Join(devicePath, "hwmon"))
 		accelerators = append(accelerators, AcceleratorObservation{
-			ID: pciAddress, Vendor: vendor, UtilizationPercent: boundedPercent(utilization), TemperatureC: temperature,
-			UtilizationAvailable: utilizationErr == nil && utilizationText != "", TemperatureAvailable: temperature > 0,
+			ID: pciAddress, Vendor: vendor, MemoryUsedBytes: used, MemoryTotalBytes: total, UtilizationPercent: boundedPercent(utilization), TemperatureC: temperature,
+			UtilizationAvailable: available, TemperatureAvailable: temperature > 0,
 		})
 	}
 	var maximumTemperature, utilizationSum float64
@@ -62,84 +86,77 @@ func collectHardwareMetrics(hwmonRoot, drmRoot string) (float64, float64, float6
 	return cpuTemperature, maximumTemperature, averageUtilization, utilizationCount > 0, temperatureAvailable, accelerators
 }
 
-func collectCPUTemperature(root string) float64 {
-	entries, err := os.ReadDir(root)
-	if err != nil {
-		if root == "/sys/class/hwmon" {
-			return collectThermalZoneTemperature("/sys/class/thermal")
-		}
-		return 0
-	}
-	var maximum float64
+func collectCPUTemperature(root string) CPUTemperatureReading {
+	result := CPUTemperatureReading{Source: "hwmon/thermal-zone", Confidence: "high"}
+	entries, _ := os.ReadDir(root)
 	for _, entry := range entries {
-		deviceRoot := filepath.Join(root, entry.Name())
-		name := strings.ToLower(strings.TrimSpace(readText(filepath.Join(deviceRoot, "name"))))
-		value := float64(0)
-		if strings.Contains(name, "coretemp") || strings.Contains(name, "k10temp") ||
-			strings.Contains(name, "cpu") || strings.Contains(name, "soc") || strings.Contains(name, "acpitz") {
-			value = collectDeviceTemperature(deviceRoot)
-		} else {
-			// Some ARM and server hwmon drivers use a generic device name but
-			// identify CPU sensors through temp*_label.
-			value = collectLabeledCPUTemperature(deviceRoot)
+		directory := filepath.Join(root, entry.Name())
+		name := strings.ToLower(strings.TrimSpace(readText(filepath.Join(directory, "name"))))
+		isCPU := strings.Contains(name, "coretemp") || strings.Contains(name, "k10temp") || strings.Contains(name, "cpu") || strings.Contains(name, "soc") || strings.Contains(name, "acpitz")
+		deviceID := entry.Name()
+		if device, err := filepath.EvalSymlinks(filepath.Join(directory, "device")); err == nil {
+			deviceID = name + "/" + filepath.Base(device)
 		}
-		if value > maximum {
-			maximum = value
+		inputs, _ := filepath.Glob(filepath.Join(directory, "temp*_input"))
+		for _, input := range inputs {
+			channel := strings.TrimSuffix(filepath.Base(input), "_input")
+			label := strings.TrimSpace(readText(filepath.Join(directory, channel+"_label")))
+			if name == "k10temp" && label == "" {
+				switch channel {
+				case "temp1":
+					label = "Tctl"
+				case "temp2":
+					label = "Tdie"
+				}
+			}
+			if !isCPU && !cpuHwmonLabel(strings.ToLower(label)) {
+				continue
+			}
+			id := strings.TrimSpace(deviceID + "/" + channel + " " + label)
+			result.addSensor(id, readTemperature(input))
 		}
 	}
-	if maximum == 0 && root == "/sys/class/hwmon" {
-		return collectThermalZoneTemperature("/sys/class/thermal")
+	// Keep the raw fan-control channel available for diagnostics.
+	obs := domain.NodeResourceObservation{CPUSensorTemperatures: result.Sensors}
+	if _, ok := obs.SeparateCPUControl(); ok {
+		result.Celsius = obs.CPUTemperatureC
+		if !obs.CPUTemperatureAvailable {
+			result.Source, result.Confidence = obs.CPUTemperatureSource, obs.CPUTemperatureConfidence
+		}
 	}
-	return maximum
+	if result.Celsius == 0 && root == "/sys/class/hwmon" {
+		zones, _ := filepath.Glob("/sys/class/thermal/thermal_zone*")
+		for _, zone := range zones {
+			kind := strings.ToLower(strings.TrimSpace(readText(filepath.Join(zone, "type"))))
+			if strings.Contains(kind, "cpu") || strings.Contains(kind, "soc") || strings.Contains(kind, "package") || strings.Contains(kind, "x86_pkg") || strings.Contains(kind, "acpitz") {
+				if c := readTemperature(filepath.Join(zone, "temp")); validTemperature(c) {
+					result.addSensor(filepath.Base(zone)+"/"+kind, c)
+					result.Source, result.Confidence = "hwmon/thermal-zone", "high"
+				}
+			}
+		}
+	}
+	return result
 }
 
-func collectThermalZoneTemperature(root string) float64 {
-	zones, _ := filepath.Glob(filepath.Join(root, "thermal_zone*"))
-	var maximum float64
-	for _, zone := range zones {
-		kind := strings.ToLower(strings.TrimSpace(readText(filepath.Join(zone, "type"))))
-		if !strings.Contains(kind, "cpu") && !strings.Contains(kind, "soc") && !strings.Contains(kind, "package") &&
-			!strings.Contains(kind, "x86_pkg") && !strings.Contains(kind, "acpitz") {
-			continue
-		}
-		raw, err := strconv.ParseFloat(strings.TrimSpace(readText(filepath.Join(zone, "temp"))), 64)
-		if err != nil {
-			continue
-		}
-		if raw > 1000 {
-			raw /= 1000
-		}
-		if raw > maximum && raw < 250 {
-			maximum = raw
+func cpuHwmonLabel(label string) bool {
+	for _, excluded := range []string{"gpu", "nvme", "wifi", "ambient"} {
+		if strings.Contains(label, excluded) {
+			return false
 		}
 	}
-	return maximum
-}
-
-func collectLabeledCPUTemperature(root string) float64 {
-	labels, _ := filepath.Glob(filepath.Join(root, "temp*_label"))
-	var maximum float64
-	for _, labelPath := range labels {
-		label := strings.ToLower(strings.TrimSpace(readText(labelPath)))
-		if strings.Contains(label, "gpu") || strings.Contains(label, "nvme") ||
-			strings.Contains(label, "wifi") || strings.Contains(label, "ambient") {
-			continue
-		}
-		if !strings.Contains(label, "cpu") && !strings.Contains(label, "soc") &&
-			!strings.Contains(label, "package") && !strings.Contains(label, "tdie") &&
-			!strings.Contains(label, "tctl") && !strings.Contains(label, "core") {
-			continue
-		}
-		inputPath := strings.TrimSuffix(labelPath, "_label") + "_input"
-		if value := readTemperature(inputPath); value > maximum {
-			maximum = value
+	for _, cpu := range []string{"cpu", "soc", "package", "tdie", "tctl", "core"} {
+		if strings.Contains(label, cpu) {
+			return true
 		}
 	}
-	return maximum
+	return false
 }
 
 func collectDeviceTemperature(root string) float64 {
-	paths, _ := filepath.Glob(filepath.Join(root, "temp*_input"))
+	paths, _ := filepath.Glob(filepath.Join(root, "hwmon*", "temp*_input"))
+	legacy, _ := filepath.Glob(filepath.Join(root, "temp*_input"))
+	paths = append(paths, legacy...)
 	var maximum float64
 	for _, path := range paths {
 		if value := readTemperature(path); value > maximum {

@@ -68,29 +68,40 @@ func (store *Store) Put(ctx context.Context, alert domain.Alert) error {
 }
 
 func (store *Store) PutTransition(ctx context.Context, alert domain.Alert) error {
+	return store.PutBatch(ctx, []domain.Alert{alert}, true)
+}
+
+// PutBatch commits a node's grouped ignore decision and its notification records
+// together. An error cannot leave only some of its peers ignored.
+func (store *Store) PutBatch(ctx context.Context, items []domain.Alert, transitions bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	return store.database.Update(func(transaction *bbolt.Tx) error {
 		alerts := transaction.Bucket(alertsBucket)
-		previous := domain.Alert{}
-		if encoded := alerts.Get([]byte(alert.ID)); encoded != nil {
-			if err := json.Unmarshal(encoded, &previous); err != nil {
-				return err
-			}
-		}
-		if err := putAlert(alerts, alert, store.retention); err != nil {
-			return err
-		}
-		delivery := newDelivery(previous, alert, time.Now().UTC())
 		deliveries := transaction.Bucket(deliveriesBucket)
-		if deliveries.Get([]byte(delivery.ID)) == nil {
-			encoded, err := json.Marshal(delivery)
-			if err != nil {
+		for _, alert := range items {
+			previous := domain.Alert{}
+			if encoded := alerts.Get([]byte(alert.ID)); encoded != nil {
+				if err := json.Unmarshal(encoded, &previous); err != nil {
+					return err
+				}
+			}
+			if err := putAlert(alerts, alert, store.retention); err != nil {
 				return err
 			}
-			if err := deliveries.Put([]byte(delivery.ID), encoded); err != nil {
-				return err
+			if !transitions {
+				continue
+			}
+			delivery := newDelivery(previous, alert, time.Now().UTC())
+			if deliveries.Get([]byte(delivery.ID)) == nil {
+				encoded, err := json.Marshal(delivery)
+				if err != nil {
+					return err
+				}
+				if err := deliveries.Put([]byte(delivery.ID), encoded); err != nil {
+					return err
+				}
 			}
 		}
 		return pruneDeliveries(deliveries, store.deliveryRetention)

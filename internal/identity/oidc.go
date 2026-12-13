@@ -106,7 +106,8 @@ func (verifier *StrictOIDCVerifier) Verify(ctx context.Context, token string) (O
 	}
 	name, _ := claims["name"].(string)
 	groups := stringSliceClaim(claims[verifier.groupsClaim])
-	return OIDCClaims{Subject: subject, Name: name, Groups: groups}, nil
+	expires, _ := claims["exp"].(float64) // checked by numericTimeAfter above
+	return OIDCClaims{Subject: subject, Name: name, Groups: groups, ExpiresAt: time.Unix(int64(expires), 0).UTC()}, nil
 }
 
 func (verifier *StrictOIDCVerifier) key(ctx context.Context, id string) (*rsa.PublicKey, error) {

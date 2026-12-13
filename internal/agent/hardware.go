@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"sort"
 	"strconv"
@@ -14,6 +15,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/xirang-grid/xirang/internal/domain"
 )
 
 type cpuCapability struct {
@@ -176,6 +179,9 @@ func benchmarkCPU(duration time.Duration) float64 {
 }
 
 func detectNVIDIAGPUs(includeMetrics bool) []nvidiaGPU {
+	if !hostNVIDIAProbe.allow("/", time.Now()) {
+		return nil
+	}
 	// multiprocessor_count is not exposed by a number of otherwise supported
 	// NVIDIA driver branches. Query only portable nvidia-smi fields and derive
 	// SM count from the known model profile when the driver omits it.
@@ -189,7 +195,11 @@ func detectNVIDIAGPUs(includeMetrics bool) []nvidiaGPU {
 	if err != nil {
 		return nil
 	}
-	return parseNVIDIASMI(output, includeMetrics)
+	gpus := parseNVIDIASMI(output, includeMetrics)
+	if len(gpus) > 0 {
+		hostNVIDIAProbe.observed()
+	}
+	return gpus
 }
 
 func parseNVIDIASMI(output []byte, includeMetrics bool) []nvidiaGPU {
@@ -216,9 +226,15 @@ func parseNVIDIASMI(output []byte, includeMetrics bool) []nvidiaGPU {
 		if includeMetrics {
 			var parseErr error
 			gpu.Utilization, parseErr = strconv.ParseFloat(parts[4], 64)
-			gpu.UtilizationAvailable = parseErr == nil
+			gpu.UtilizationAvailable = parseErr == nil && gpu.Utilization >= 0 && gpu.Utilization <= 100
+			if !gpu.UtilizationAvailable {
+				gpu.Utilization = 0
+			}
 			gpu.Temperature, parseErr = strconv.ParseFloat(parts[5], 64)
-			gpu.TemperatureAvailable = parseErr == nil
+			gpu.TemperatureAvailable = parseErr == nil && gpu.Temperature > 0 && gpu.Temperature < 250
+			if !gpu.TemperatureAvailable {
+				gpu.Temperature = 0
+			}
 			usedMiB, _ := strconv.ParseUint(parts[6], 10, 64)
 			totalMiB, _ := strconv.ParseUint(parts[7], 10, 64)
 			gpu.MemoryUsedBytes, gpu.MemoryTotalBytes = usedMiB<<20, totalMiB<<20
@@ -229,17 +245,10 @@ func parseNVIDIASMI(output []byte, includeMetrics bool) []nvidiaGPU {
 }
 
 func normalizePCIAddress(value string) string {
-	value = strings.ToLower(strings.TrimSpace(value))
-	if len(value) == 16 && strings.Count(value, ":") == 2 {
-		return "0000:" + value[9:]
+	if address, ok := domain.CanonicalPCIAddress(value); ok {
+		return address
 	}
-	if len(value) == 12 && strings.Count(value, ":") == 2 {
-		return value
-	}
-	if len(value) == 8 && strings.Count(value, ":") == 1 {
-		return "0000:" + value
-	}
-	return value
+	return strings.ToLower(strings.TrimSpace(value))
 }
 
 // Values are a coarse CUDA-core proxy for compute capabilities represented by
@@ -301,37 +310,85 @@ func computeWeight(cpuScore float64, devices []DeviceInventory) float64 {
 }
 
 func fallbackGPUModel(vendor, deviceID string) string {
-	name := map[string]string{"nvidia": "NVIDIA", "amd": "AMD", "intel": "Intel"}[vendor]
+	name := map[string]string{"nvidia": "NVIDIA", "amd": "AMD", "intel": "Intel", "moorethreads": "Moore Threads"}[vendor]
 	if name == "" {
 		name = "GPU"
 	}
 	return fmt.Sprintf("%s GPU %s", name, strings.TrimPrefix(deviceID, "0x"))
 }
 
-func pciDisplayModel(address, fallback string) string {
+// pciutils emits one record per PCI function. Read the inventory once per
+// collection so a multi-GPU host does not fork lspci for each render node.
+func pciDisplayModels() map[string]string {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	output, err := exec.CommandContext(ctx, "lspci", "-s", address, "-mm").Output()
+	output, err := exec.CommandContext(ctx, "lspci", "-D", "-mm").Output()
 	if err != nil {
-		return fallback
+		return nil
 	}
-	var quoted []string
-	text := string(output)
-	for {
-		start := strings.IndexByte(text, '"')
-		if start < 0 {
-			break
+	return parsePCIDisplayModels(string(output))
+}
+
+func parsePCIDisplayModels(output string) map[string]string {
+	result := map[string]string{}
+	for line := range strings.SplitSeq(output, "\n") {
+		address, fields, ok := strings.Cut(line, " ")
+		pci, valid := domain.CanonicalPCIAddress(address)
+		if !ok || !valid {
+			continue
 		}
-		text = text[start+1:]
-		end := strings.IndexByte(text, '"')
-		if end < 0 {
-			break
+		var values [3]string
+		for i := range values {
+			fields = strings.TrimSpace(fields)
+			if !strings.HasPrefix(fields, "\"") {
+				break
+			}
+			var end int
+			for end = 1; end < len(fields); end++ {
+				if fields[end] == '\\' && end+1 < len(fields) {
+					end++
+					continue
+				}
+				if fields[end] == '"' {
+					break
+				}
+			}
+			if end >= len(fields) {
+				break
+			}
+			v, err := strconv.Unquote(fields[:end+1])
+			if err != nil {
+				break
+			}
+			values[i] = v
+			fields = fields[end+1:]
 		}
-		quoted = append(quoted, text[:end])
-		text = text[end+1:]
+		if values[1] != "" && values[2] != "" {
+			result[pci] = values[1] + " " + values[2]
+		}
 	}
-	if len(quoted) >= 3 {
-		return strings.TrimSpace(quoted[1] + " " + quoted[2])
+	return result
+}
+
+func drmGPUVendor(devicePath, vendorID string) string {
+	switch vendorID {
+	case "0x1002":
+		return "amd"
+	case "0x10de":
+		return "nvidia"
+	case "0x8086":
+		return "intel"
+	case "0x1ed5":
+		return "moorethreads"
 	}
-	return fallback
+	v, err := strconv.ParseUint(strings.TrimPrefix(vendorID, "0x"), 16, 16)
+	// ASPEED display controllers provide the BMC console.
+	if err != nil || v == 0 || v == 0xffff || v == 0x1a03 {
+		return ""
+	}
+	class, ce := strconv.ParseUint(strings.TrimPrefix(strings.TrimSpace(readText(filepath.Join(devicePath, "class"))), "0x"), 16, 24)
+	if ce == nil && class>>16 == 3 {
+		return fmt.Sprintf("pci-%04x", v)
+	}
+	return ""
 }

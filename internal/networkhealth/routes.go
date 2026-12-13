@@ -156,15 +156,19 @@ func (r *Resolver) Paths(ctx context.Context, source, target string) ([]Path, er
 		if err != nil {
 			return nil, err
 		}
-		valid := paths[:0]
-		for _, path := range paths {
-			if OwnsAddress(a, path.SourceInterface, path.SourceAddress) && OwnsAddress(b, path.TargetInterface, path.TargetAddress) {
-				valid = append(valid, path)
-			}
-		}
-		paths = valid
+		paths = ownedPaths(paths, a, b)
 	}
 	return paths, nil
+}
+
+func ownedPaths(paths []Path, a, b domain.NodeInventorySnapshot) []Path {
+	valid := paths[:0]
+	for _, path := range paths {
+		if OwnsAddress(a, path.SourceInterface, path.SourceAddress) && OwnsAddress(b, path.TargetInterface, path.TargetAddress) {
+			valid = append(valid, path)
+		}
+	}
+	return valid
 }
 
 // OwnsAddress checks exact inventory membership; it never resolves hostnames or
@@ -181,4 +185,59 @@ func OwnsAddress(inventory domain.NodeInventorySnapshot, iface, address string) 
 		}
 	}
 	return false
+}
+
+// PathsTo builds the view for one storage reconciliation. Index the reciprocal
+// edges against the fixed server once, and read its interface inventory once.
+// A changing graph cannot mix two generations within a single export policy.
+func (r *Resolver) PathsTo(ctx context.Context, target string) func(context.Context, string) ([]Path, error) {
+	unavailable := func(err error) func(context.Context, string) ([]Path, error) {
+		return func(context.Context, string) ([]Path, error) { return nil, err }
+	}
+	active := map[string]bool{}
+	if r.Nodes != nil {
+		nodes, err := r.Nodes.ListNodes(ctx)
+		if err != nil {
+			return unavailable(err)
+		}
+		for _, node := range nodes {
+			active[node.ID] = node.RemovedAt == nil && node.CertificateRevokedAt == nil
+		}
+		if !active[target] {
+			return unavailable(errors.New("network path endpoint is absent or revoked"))
+		}
+	}
+	snapshot, err := r.Snapshots.LatestSnapshot(ctx)
+	if err != nil {
+		return unavailable(err)
+	}
+	byClient := map[string][]domain.TopologyEdge{}
+	for _, edge := range snapshot.Edges {
+		if edge.SourceID == target {
+			byClient[edge.TargetID] = append(byClient[edge.TargetID], edge)
+		} else if edge.TargetID == target {
+			byClient[edge.SourceID] = append(byClient[edge.SourceID], edge)
+		}
+	}
+	var targetInv domain.NodeInventorySnapshot
+	if r.Telemetry != nil {
+		targetInv, err = r.Telemetry.GetInventory(ctx, target)
+		if err != nil {
+			return unavailable(err)
+		}
+	}
+	return func(ctx context.Context, source string) ([]Path, error) {
+		if r.Nodes != nil && !active[source] {
+			return nil, errors.New("network path endpoint is absent or revoked")
+		}
+		paths := RankedPaths(domain.TopologySnapshot{Edges: byClient[source]}, source, target, time.Now())
+		if r.Telemetry != nil && len(paths) > 0 {
+			src, err := r.Telemetry.GetInventory(ctx, source)
+			if err != nil {
+				return nil, err
+			}
+			return ownedPaths(paths, src, targetInv), nil
+		}
+		return paths, nil
+	}
 }

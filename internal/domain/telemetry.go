@@ -50,6 +50,7 @@ type NodeResourceObservation struct {
 	InterfaceCounters        map[string]NetworkInterfaceCounters `json:"interfaceCounters,omitempty"`
 	CPUTemperatureC          float64                             `json:"cpuTemperatureC,omitempty"`
 	CPUTemperatureAvailable  bool                                `json:"cpuTemperatureAvailable"`
+	CPUSensorTemperatures    map[string]float64                  `json:"cpuSensorTemperatures,omitempty"`
 	CPUTemperatureSource     string                              `json:"cpuTemperatureSource,omitempty"`
 	CPUTemperatureConfidence string                              `json:"cpuTemperatureConfidence,omitempty"`
 	GPUTemperatureC          float64                             `json:"gpuTemperatureC,omitempty"`

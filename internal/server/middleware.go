@@ -63,9 +63,12 @@ func accessMiddleware(service *identity.AccessService, bootstrapToken string, ne
 	})
 }
 
+func publicEmailRoute(path string) bool {
+	return path == "/api/v1/auth/email/verify" || path == "/api/v1/auth/password/forgot" || path == "/api/v1/auth/password/reset"
+}
 func publicIdentityRoute(method, path string) bool {
 	return (method == http.MethodGet && path == "/api/v1/setup/status") ||
-		(method == http.MethodPost && (path == "/api/v1/setup/admin" || path == "/api/v1/auth/register" || path == "/api/v1/auth/login" || path == "/api/v1/auth/token"))
+		(method == http.MethodPost && (path == "/api/v1/setup/admin" || path == "/api/v1/auth/register" || publicEmailRoute(path) || path == "/api/v1/auth/login" || path == "/api/v1/auth/token"))
 }
 
 // credentialOptionalRoute reports whether a request carrying no Authorization
@@ -83,7 +86,7 @@ func credentialOptionalRoute(method, path string) bool {
 	switch method {
 	case http.MethodGet:
 		switch path {
-		case "/api/v1/network-paths":
+		case "/api/v1/network-paths", "/api/v1/native-update", "/api/v1/compute-accounts":
 			// The handler validates the active enrolled node certificate.
 			return true
 		case "/api/v1/version", "/api/v1/capabilities", "/api/v1/enrollment/ca", "/api/v1/cluster/branding":
@@ -96,7 +99,7 @@ func credentialOptionalRoute(method, path string) bool {
 		// Agents fetch build artifacts with their enrolled client certificate.
 		return strings.HasPrefix(path, "/artifacts/")
 	case http.MethodPost:
-		if path == "/api/v1/enrollment/register" {
+		if path == "/api/v1/enrollment/register" || path == "/api/v1/compute-accounts" {
 			return true
 		}
 		// Node certificate rotation and heartbeat authenticate with the
@@ -119,7 +122,7 @@ func requiredPermission(method, path string) string {
 		}
 		return identity.PermissionAccessManage
 	}
-	if strings.HasPrefix(path, "/api/v1/nodes/") && strings.Contains(path, "/health") {
+	if path == "/api/v1/health/fleet" || strings.HasPrefix(path, "/api/v1/nodes/") && strings.Contains(path, "/health") {
 		return identity.PermissionAccessManage
 	}
 	if path == "/api/v1/cluster/branding" {
@@ -138,7 +141,10 @@ func requiredPermission(method, path string) string {
 		return identity.PermissionRead
 	}
 	if strings.HasPrefix(path, "/api/v1/terminal") {
-		return identity.PermissionAccessManage
+		if path == "/api/v1/terminal/identities" && method == http.MethodPut {
+			return identity.PermissionAccessManage
+		}
+		return identity.PermissionJobsManage
 	}
 	if strings.HasPrefix(path, "/api/v1/job-templates") {
 		if method == http.MethodGet {
@@ -147,7 +153,7 @@ func requiredPermission(method, path string) string {
 		return identity.PermissionJobTemplates
 	}
 	if strings.HasPrefix(path, "/api/v1/access/") {
-		if path == "/api/v1/access/me" {
+		if path == "/api/v1/access/me" || path == "/api/v1/access/me/email" || path == "/api/v1/access/me/profile" {
 			return identity.PermissionRead
 		}
 		return identity.PermissionAccessManage
@@ -164,7 +170,7 @@ func requiredPermission(method, path string) string {
 		}
 		return identity.PermissionAccessManage
 	}
-	if path == "/api/v1/build-retention" || path == "/api/v1/builds/cleanup" {
+	if path == "/api/v1/build-retention" || path == "/api/v1/builds/cleanup" || (path == "/api/v1/software" && method != http.MethodGet) {
 		return identity.PermissionAccessManage
 	}
 	if strings.HasPrefix(path, "/api/v1/audit") {
@@ -304,8 +310,51 @@ func securityHeadersMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-func rateLimitMiddleware(rate, burst float64, next http.Handler) http.Handler {
-	return throttleMiddleware(rate, burst, "management API rate limit exceeded", nil, next)
+func peerKey(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	if host == "" {
+		return "local"
+	}
+	return host
+}
+
+// Only authenticated management reads are eligible for an account bucket.
+// Public endpoints, agent traffic and writes keep their existing source limits.
+func managementRead(r *http.Request) bool {
+	return r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/") &&
+		!credentialOptionalRoute(r.Method, r.URL.Path) && !publicIdentityRoute(r.Method, r.URL.Path) &&
+		strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ")
+}
+
+func readAccountLimit(next http.Handler) http.Handler {
+	return throttleMiddleware(20, 40, "management API rate limit exceeded", func(r *http.Request) string {
+		if !managementRead(r) {
+			return ""
+		}
+		if principal, ok := identity.PrincipalFromContext(r.Context()); ok {
+			if id := principalIdentity(principal); id != "" {
+				return "account:" + id
+			}
+		}
+		return "peer:" + peerKey(r)
+	}, next)
+}
+
+func managementIngress(next http.Handler) http.Handler {
+	// Bound authentication work even when several thousand accounts share a proxy.
+	accountReads := throttleMiddleware(512, 1024, "management API rate limit exceeded", peerKey, next)
+	accountReads = throttleMiddleware(2048, 4096, "management API rate limit exceeded", func(*http.Request) string { return "all" }, accountReads)
+	other := throttleMiddleware(20, 40, "management API rate limit exceeded", peerKey, next)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if managementRead(r) {
+			accountReads.ServeHTTP(w, r)
+			return
+		}
+		other.ServeHTTP(w, r)
+	})
 }
 
 // credentialThrottleRoute selects the endpoints that verify a password. They
@@ -313,15 +362,12 @@ func rateLimitMiddleware(rate, burst float64, next http.Handler) http.Handler {
 // Argon2 hash and because they are the endpoints worth guessing against.
 
 func credentialThrottleRoute(method, path string) bool {
-	return method == http.MethodPost &&
-		(path == "/api/v1/auth/login" || path == "/api/v1/auth/token" || path == "/api/v1/auth/register" || path == "/api/v1/setup/admin")
+	return (method == http.MethodPut && path == "/api/v1/access/me/email") || method == http.MethodPost &&
+		(path == "/api/v1/auth/login" || path == "/api/v1/auth/token" || path == "/api/v1/auth/register" || publicEmailRoute(path) || path == "/api/v1/setup/admin")
 }
 
-// throttleMiddleware applies a per-peer token bucket. When applies is nil every
-// request is metered; otherwise only the selected routes are, leaving a second
-// bucket free to meter a narrower set at a different rate.
-
-func throttleMiddleware(rate, burst float64, message string, applies func(method, path string) bool, next http.Handler) http.Handler {
+// An empty key leaves the request outside this limiter.
+func throttleMiddleware(rate, burst float64, message string, keyFor func(*http.Request) string, next http.Handler) http.Handler {
 	type bucket struct {
 		tokens  float64
 		updated time.Time
@@ -331,16 +377,10 @@ func throttleMiddleware(rate, burst float64, message string, applies func(method
 	buckets := map[string]bucket{}
 	var lastSweep time.Time
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		if applies != nil && !applies(request.Method, request.URL.Path) {
+		host := keyFor(request)
+		if host == "" {
 			next.ServeHTTP(writer, request)
 			return
-		}
-		host, _, err := net.SplitHostPort(request.RemoteAddr)
-		if err != nil || host == "" {
-			host = request.RemoteAddr
-		}
-		if host == "" {
-			host = "local"
 		}
 		now := time.Now()
 		mu.Lock()

@@ -1,7 +1,12 @@
+import { telemetryState } from "../lib/telemetry-state";
+import { fleetTelemetryReader } from "../lib/fleet-telemetry";
+import type { NodeIndicator } from "../lib/node-status";
+import { effectiveNodeRoles, nodeDisplayName, nodeRoleLabel } from "../lib/node-name";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { getNodeInventory, getNodeObservations, getNodes, getTopology } from "../api/client";
+import { getNodes, getTopology } from "../api/client";
 import type { ClusterNode, NetworkInterfaceSnapshot, NetworkPathProbe, NodeResourceObservation, TopologyNeighbor, TopologyRoute, TopologySnapshot } from "../api/contracts";
-import { clockTime, formatBitRate, relativeTime } from "../lib/format";
+import { pollWhileVisible } from "../lib/telemetry-polling";
+import { formatBitRate, formatLastUpdate, relativeTime } from "../lib/format";
 import { usePreferences } from "../app/preferences";
 
 interface Position { x: number; y: number }
@@ -11,8 +16,6 @@ export interface ManagedLink {
   id: string;
   source: ClusterNode;
   target: ClusterNode;
-  forwardBits?: number;
-  reverseBits?: number;
   negotiatedBits?: number;
   latencyMicros?: number;
   primaryInterface?: string;
@@ -25,7 +28,7 @@ export interface ManagedLink {
 }
 type Selection = { kind: "node" | "link"; id: string } | null;
 export function TopologyPage({ token }: { token: string }) {
-  const { refreshMs, t } = usePreferences();
+  const { polling, t } = usePreferences();
   const [nodes, setNodes] = useState<ClusterNode[]>([]);
   const [rates, setRates] = useState<Record<string, NodeRate>>({});
   const [topology, setTopology] = useState<TopologySnapshot | null>(null);
@@ -35,6 +38,7 @@ export function TopologyPage({ token }: { token: string }) {
   const [error, setError] = useState("");
   const strongestPrimary = useRef<Record<string, { capacity: number; path: string }>>({});
 
+  const readFleet = useMemo(() => fleetTelemetryReader(token), [token]);
   const load = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
     try {
@@ -47,17 +51,11 @@ export function TopologyPage({ token }: { token: string }) {
       ]);
       const registered = nodeItems.filter((node) => node.status !== "rejected")
         .sort((left, right) => Date.parse(left.createdAt) - Date.parse(right.createdAt) || left.id.localeCompare(right.id));
-      const measurements = await Promise.all(registered.map(async (node) => {
-        try {
-          const [observations, inventory] = await Promise.all([
-            getNodeObservations(node.id, token, 2, signal),
-            getNodeInventory(node.id, token, signal),
-          ]);
-          return [node.id, nodeRate(observations, inventory.networkInterfaces ?? [])] as const;
-        } catch {
-          return [node.id, { interfaces: [] } as NodeRate] as const;
-        }
-      }));
+      const records = await readFleet(registered.map(node => node.id), signal);
+      const measurements = registered.map(node => {
+        const {observations, inventory} = records.get(node.id)!;
+        return [node.id, nodeRate(telemetryState({node, observations}, Date.now(), false, t) ? [] : observations, inventory?.networkInterfaces ?? [])] as const;
+      });
       if (signal?.aborted) return;
       setNodes(registered);
       setRates(Object.fromEntries(measurements));
@@ -66,17 +64,13 @@ export function TopologyPage({ token }: { token: string }) {
       setError("");
     } catch (cause) {
       if (!signal?.aborted) setError(cause instanceof Error ? cause.message : t("无法读取节点拓扑", "Unable to load node topology"));
+      return false;
     } finally {
       if (!signal?.aborted) setLoading(false);
     }
-  }, [token, t]);
+  }, [token, t, readFleet]);
 
-  useEffect(() => {
-    const controller = new AbortController();
-    void load(controller.signal);
-    const timer = window.setInterval(() => void load(controller.signal), refreshMs);
-    return () => { controller.abort(); window.clearInterval(timer); };
-  }, [load, refreshMs]);
+  useEffect(() => pollWhileVisible(load, polling), [load, polling]);
 
   const links = useMemo(() => buildObservedLinks(nodes, rates, topology, strongestPrimary.current), [nodes, rates, topology]);
   useEffect(() => {
@@ -92,12 +86,14 @@ export function TopologyPage({ token }: { token: string }) {
   const selectedLink = selection?.kind === "link" ? links.find((link) => link.id === selection.id) ?? null : null;
   const readyNodes = nodes.filter((node) => node.status === "ready").length;
   const healthyLinks = links.filter((link) => link.health === "healthy").length;
-  const currentRate = aggregateBidirectionalRate(links);
+  const [linkPage, setLinkPage] = useState(0);
+  const listPage = Math.min(linkPage, Math.max(0, Math.ceil(links.length / 50) - 1));
+  const currentRate = aggregateInterfaceRates(nodes, rates);
 
   return <section>
     <header className="page-header">
       <div><h1>{t("网络拓扑", "Network topology")}</h1></div>
-      <div className={`live-indicator ${error ? "live-indicator--warning" : ""}`} title={error || undefined}><span />{lastRefreshedAt ? `${t("更新于", "Updated at")} ${clockTime(lastRefreshedAt)}` : t("等待更新", "Waiting for update")}</div>
+      <div className={`live-indicator ${error ? "live-indicator--warning" : ""}`} title={error || undefined}><span />{formatLastUpdate(lastRefreshedAt, t)}</div>
     </header>
     {error && <p className="error-banner" role="alert">{error}</p>}
     {loading && nodes.length === 0 ? <TopologyAwaiting t={t} /> : nodes.length === 0 ? <TopologyEmpty t={t} /> : <>
@@ -106,68 +102,141 @@ export function TopologyPage({ token }: { token: string }) {
         <TopologyMetric label={t("当前就绪", "Currently ready")} value={`${readyNodes} / ${nodes.length}`} tone={readyNodes < nodes.length ? "attention" : undefined} />
         <TopologyMetric label={t("节点连接", "Node links")} value={links.length} />
         <TopologyMetric label={t("健康连接", "Healthy links")} value={`${healthyLinks} / ${links.length}`} tone={healthyLinks < links.length ? "attention" : undefined} />
-        <TopologyMetric label={t("双向交换总速率", "Aggregate bidirectional rate")} value={formatBitRate(currentRate)} />
+        <TopologyMetric label={t("接口发送速率", "Interface transmit rate")} value={formatRate(currentRate.transmittedBits, t)} />
+        <TopologyMetric label={t("接口接收速率", "Interface receive rate")} value={formatRate(currentRate.receivedBits, t)} />
       </div>
       <div className="topology-workspace">
         <div className="topology-stage">
-          <div className="graph-toolbar graph-toolbar--managed"><span><i className="graph-key graph-key--healthy" />{t("连接正常", "Healthy")}</span><span><i className="graph-key graph-key--attention" />{t("节点受限", "Node restricted")}</span><span><i className="graph-key graph-key--offline" />{t("连接不可用", "Unavailable")}</span><small>{t("选择连接可查看两个方向对应的节点与速率", "Select a link to inspect both directions and rates")}</small></div>
+          <div className="graph-toolbar graph-toolbar--managed"><span><i className="graph-key graph-key--healthy" />{t("连接正常", "Healthy")}</span><span><i className="graph-key graph-key--attention" />{t("节点受限", "Node restricted")}</span><span><i className="graph-key graph-key--offline" />{t("连接不可用", "Unavailable")}</span><small>{t("选择连接查看接口和路径", "Select a link to inspect its interfaces and paths")}</small></div>
           <NodeTopologyGraph nodes={nodes} links={links} selection={selection} onSelect={setSelection} />
-          <div className="graph-footnote"><span>{t(`${nodes.length} 个已加入节点`, `${nodes.length} enrolled nodes`)}</span><span>{lastRefreshedAt ? `${t("更新于", "Updated at")} ${clockTime(lastRefreshedAt)}` : t("等待更新", "Waiting for update")}</span></div>
+          <div className="graph-footnote"><span>{t(`${nodes.length} 个已加入节点`, `${nodes.length} enrolled nodes`)}</span><span>{formatLastUpdate(lastRefreshedAt, t)}</span></div>
         </div>
         <TopologyInspector node={selectedNode} link={selectedLink} rate={selectedNode ? rates[selectedNode.id] : undefined} t={t} />
       </div>
       <article className="topology-list managed-link-list">
-        <header><div><h2>{t("双向速率与链路选择", "Bidirectional rates and path selection")}</h2></div><small>{t("最新采样", "Latest sample")}</small></header>
-        {links.map((link) => <button type="button" key={link.id} onClick={() => setSelection({ kind: "link", id: link.id })}>
-          <strong>{link.source.name} <b>↔</b> {link.target.name}</strong><span>{linkPathLabel(link, t)} · {negotiatedLabel(link, t, t("协商", "negotiated"))}</span>
-          <small>{link.source.name} → {formatLinkRate(link, link.forwardBits, t)} · {link.target.name} → {formatLinkRate(link, link.reverseBits, t)} · {fallbackLabel(link, t)}{link.fallbackPaths.length ? t(` · 备用：${link.fallbackPaths.join("；")}`, ` · fallback: ${link.fallbackPaths.join("; ")}`) : ""}</small>
+        <header><div><h2>{t("链路与路径选择", "Links and path selection")}</h2></div><small>{t("最新采样", "Latest sample")}</small></header>
+        {links.length > 50 && <PageControls page={listPage} total={Math.ceil(links.length / 50)} change={setLinkPage} />}
+        {links.slice(listPage * 50, (listPage + 1) * 50).map((link) => <button type="button" key={link.id} onClick={() => setSelection({ kind: "link", id: link.id })}>
+          <strong>{nodeDisplayName(link.source)} <b>↔</b> {nodeDisplayName(link.target)}</strong><span>{linkPathLabel(link, t)} · {negotiatedLabel(link, t, t("协商", "negotiated"))}</span>
+          <small>{fallbackLabel(link, t)}{link.fallbackPaths.length ? t(` · 备用：${link.fallbackPaths.join("；")}`, ` · fallback: ${link.fallbackPaths.join("; ")}`) : ""}</small>
         </button>)}
       </article>
     </>}
   </section>;
 }
 
-export function NodeTopologyGraph({ nodes, links, selection = null, onSelect, compact = false }: {
+interface GraphProps {
   nodes: ClusterNode[]; links: ManagedLink[]; selection?: Selection;
-  onSelect: (selection: NonNullable<Selection>) => void; compact?: boolean;
-}) {
+  onSelect: (selection: NonNullable<Selection>) => void; compact?: boolean; indicators?: Record<string, NodeIndicator>;
+}
+
+function PageControls({page, total, change}: {page: number; total: number; change: (value: number) => void}) {
+  const {t} = usePreferences();
+  return <span className="topology-pager">
+    <button type="button" disabled={page === 0} onClick={() => change(page - 1)} aria-label={t("上一页", "Previous page")}>‹</button>
+    <small>{page + 1} / {total}</small>
+    <button type="button" disabled={page + 1 >= total} onClick={() => change(page + 1)} aria-label={t("下一页", "Next page")}>›</button>
+  </span>;
+}
+
+export function NodeTopologyGraph(props: GraphProps) {
+  const {t} = usePreferences();
+  const [mode, setMode] = useState<"nodes" | "links">("nodes");
+  const [page, setPage] = useState(0);
+  const {nodes, links} = props;
+  const paginated = nodes.length > 48 || links.length > 96;
+  const showLinks = mode === "links" && links.length > 0;
+  const count = showLinks ? links.length : nodes.length;
+  const total = Math.max(1, Math.ceil(count / 24));
+  const current = Math.min(page, total - 1);
+  const subset = useMemo(() => {
+    if (!paginated) return {nodes, links};
+    if (showLinks) {
+      const visible = links.slice(current * 24, (current + 1) * 24);
+      const ids = new Set(visible.flatMap(link => [link.source.id, link.target.id]));
+      return {nodes: nodes.filter(node => ids.has(node.id)), links: visible};
+    }
+    const visible = nodes.slice(current * 24, (current + 1) * 24);
+    const ids = new Set(visible.map(node => node.id));
+    return {nodes: visible, links: links.filter(link => ids.has(link.source.id) && ids.has(link.target.id))};
+  }, [paginated, showLinks, current, nodes, links]);
+  return <>
+    {paginated && <div className="topology-paging">
+      <select aria-label={t("拓扑分页方式", "Topology grouping")} value={showLinks ? "links" : "nodes"} onChange={event => {
+        setMode(event.target.value === "links" ? "links" : "nodes"); setPage(0);
+      }}>
+        <option value="nodes">{t("按节点浏览", "Browse nodes")}</option>
+        {links.length > 0 && <option value="links">{t("按连接浏览", "Browse links")}</option>}
+      </select>
+      <PageControls page={current} total={total} change={setPage} />
+    </div>}
+    <TopologyDiagram {...props} {...subset} />
+  </>;
+}
+
+function TopologyDiagram({ nodes, links, selection = null, onSelect, indicators, compact = false }: GraphProps) {
   const { t } = usePreferences();
+  const graphRef = useRef<SVGSVGElement>(null);
+  const [scale, setScale] = useState(1);
+  const width = compact ? 640 : 960, height = compact ? 320 : 540;
+  useEffect(() => {
+    const graph = graphRef.current;
+    if (!graph) return;
+    const observer = new ResizeObserver(([entry]) => {
+      if (entry.contentRect.width > 0 && entry.contentRect.height > 0) {
+        setScale(Math.min(entry.contentRect.width / width, entry.contentRect.height / height));
+      }
+    });
+    observer.observe(graph);
+    return () => observer.disconnect();
+  }, [width, height]);
+  const density = Math.max(.8, Math.min(1, Math.sqrt(4 / Math.max(1, nodes.length))));
+  const fontSize = Math.max(8, Math.min(18, (compact ? 12 : 13) * density / scale));
   const positions = useMemo(() => layoutNodes(nodes, compact), [nodes, compact]);
   const selectedNode = selection?.kind === "node" ? nodes.find((node) => node.id === selection.id) : null;
   const selectedLink = selection?.kind === "link" ? links.find((link) => link.id === selection.id) : null;
-  return <svg className={`topology-graph${compact ? " topology-graph--compact" : ""}`} viewBox={compact ? "0 0 640 320" : "0 0 960 540"} role="group" aria-label={t("XIRANG 节点网络拓扑", "XIRANG node network topology")}>
+  return <svg ref={graphRef} className={`topology-graph${compact ? " topology-graph--compact" : ""}`} viewBox={compact ? "0 0 640 320" : "0 0 960 540"} role="group" aria-label={t("XIRANG 节点网络拓扑", "XIRANG node network topology")}>
             {links.map((link) => {
               const source = positions[link.source.id], target = positions[link.target.id];
               const midpoint = { x: (source.x + target.x) / 2, y: (source.y + target.y) / 2 };
-              return <g key={link.id} className={selectedLink?.id === link.id ? "graph-edge-group selected" : "graph-edge-group"} role="button" tabIndex={0} aria-label={`${t(`连接：${link.source.name} ↔ ${link.target.name}`, `Link: ${link.source.name} ↔ ${link.target.name}`)} ↑ ${formatLinkRate(link, link.forwardBits, t)} · ↓ ${formatLinkRate(link, link.reverseBits, t)} ${negotiatedLabel(link, t, t("协商", "Negotiated"))}${link.fallback === "none" ? "" : ` ${link.fallback === "active" ? t("主链路失效", "Primary link failed") : fallbackAvailableLabel(link.fallbackInterfaces.length, t)}`}`} aria-pressed={selectedLink?.id === link.id} onClick={() => onSelect({ kind: "link", id: link.id })} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); onSelect({ kind: "link", id: link.id }); } }}>
+              const dense = links.length > 32;
+              const otherMidpoints = dense ? [] : links.filter((other) => other.id !== link.id).map((other) => ({ x: (positions[other.source.id].x + positions[other.target.id].x) / 2, y: (positions[other.source.id].y + positions[other.target.id].y) / 2 }));
+              const nearby = otherMidpoints.filter((point) => Math.abs(point.y - midpoint.y) < fontSize * 3);
+              const labelWidth = Math.max(60, Math.min(compact ? 170 : 230, ...nearby.map((point) => Math.abs(point.x - midpoint.x) - 10)));
+              const capacity = fitGraphLabel(negotiatedLabel(link, t, t("协商", "Negotiated")), fontSize, labelWidth);
+              const fallback = fitGraphLabel(link.fallback === "active" ? t("主链路失效", "Primary link failed") : fallbackAvailableLabel(link.fallbackInterfaces.length, t), fontSize, labelWidth);
+              return <g key={link.id} className={selectedLink?.id === link.id ? "graph-edge-group selected" : "graph-edge-group"} role="button" tabIndex={0} aria-label={`${t(`连接：${nodeDisplayName(link.source)} ↔ ${nodeDisplayName(link.target)}`, `Link: ${nodeDisplayName(link.source)} ↔ ${nodeDisplayName(link.target)}`)} ${negotiatedLabel(link, t, t("协商", "Negotiated"))}${link.fallback === "none" ? "" : ` ${link.fallback === "active" ? t("主链路失效", "Primary link failed") : fallbackAvailableLabel(link.fallbackInterfaces.length, t)}`}`} aria-pressed={selectedLink?.id === link.id} onClick={() => onSelect({ kind: "link", id: link.id })} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); onSelect({ kind: "link", id: link.id }); } }}>
                 <line className="graph-edge-hitbox" x1={source.x} y1={source.y} x2={target.x} y2={target.y} />
-                <line className={`graph-edge graph-edge--managed graph-edge--managed-${link.health}`} style={{ strokeWidth: edgeStrokeWidth((link.forwardBits ?? 0) + (link.reverseBits ?? 0)) }} x1={source.x} y1={source.y} x2={target.x} y2={target.y} />
-                <text className="graph-link-rate" x={midpoint.x} y={midpoint.y - 15} textAnchor="middle">↑ {formatLinkRate(link, link.forwardBits, t)} · ↓ {formatLinkRate(link, link.reverseBits, t)}</text>
-                <text className="graph-link-capacity" x={midpoint.x} y={midpoint.y + 3} textAnchor="middle">{negotiatedLabel(link, t, t("协商", "Negotiated"))}</text>
-                {link.fallback !== "none" && <text className={`graph-link-fallback graph-link-fallback--${link.fallback}`} x={midpoint.x} y={midpoint.y + 20} textAnchor="middle">{link.fallback === "active" ? t("主链路失效", "Primary link failed") : fallbackAvailableLabel(link.fallbackInterfaces.length, t)}</text>}
+                <line className={`graph-edge graph-edge--managed graph-edge--managed-${link.health}`} x1={source.x} y1={source.y} x2={target.x} y2={target.y} />
+                {(!dense || selectedLink?.id === link.id) && <><text className="graph-link-capacity" style={{ fontSize: capacity.size }} x={midpoint.x} y={midpoint.y} textAnchor="middle">{capacity.text}</text>
+                {link.fallback !== "none" && <text className={`graph-link-fallback graph-link-fallback--${link.fallback}`} style={{ fontSize: fallback.size }} x={midpoint.x} y={midpoint.y + fontSize * 1.65} textAnchor="middle">{fallback.text}</text>}</>}
               </g>;
             })}
             {nodes.map((node) => {
               const position = positions[node.id];
-              const management = effectiveRoles(node).includes("management");
-              return <g className={`graph-vertex graph-vertex--managed graph-vertex--state-${nodeVisualState(node)}${selectedNode?.id === node.id ? " selected" : ""}`} key={node.id} transform={`translate(${position.x} ${position.y})`} role="button" tabIndex={0} aria-label={`${management ? "CTRL" : "NODE"} ${node.name} ${roleText(node, t)}`} aria-pressed={selectedNode?.id === node.id} onClick={() => onSelect({ kind: "node", id: node.id })} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); onSelect({ kind: "node", id: node.id }); } }}>
-                <title>{node.name} · {roleText(node, t)}</title><circle className="graph-vertex-halo" r="39" /><circle r="27" /><text textAnchor="middle" y="3">{management ? "CTRL" : "NODE"}</text>
-                <text className="graph-label" textAnchor="middle" y="48">{compact && node.name.length > 27 ? `${node.name.slice(0, 24)}…` : node.name}</text>
-                <text className="graph-node-rate" textAnchor="middle" y="61">{roleText(node, t)}</text>
+              const management = effectiveNodeRoles(node).includes("management");
+              const above = nodes.length > 1 && position.y < height * .45;
+              const labelY = above ? -39 - fontSize * 1.65 : 40 + fontSize;
+              const labelWidth = Math.max(70, Math.min(compact ? 170 : 230, position.x * 2 - 12, (width - position.x) * 2 - 12));
+              const name = fitGraphLabel(nodeDisplayName(node), fontSize, labelWidth);
+              const roles = fitGraphLabel(roleText(node, t), fontSize * .95, labelWidth);
+              return <g className={`graph-vertex graph-vertex--managed graph-vertex--state-${indicators?.[node.id]?.tone ?? nodeVisualState(node)}${selectedNode?.id === node.id ? " selected" : ""}`} key={node.id} transform={`translate(${position.x} ${position.y})`} role="button" tabIndex={0} aria-label={`${management ? "CTRL" : "NODE"} ${nodeDisplayName(node)} ${roleText(node, t)}`} aria-pressed={selectedNode?.id === node.id} onClick={() => onSelect({ kind: "node", id: node.id })} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); onSelect({ kind: "node", id: node.id }); } }}>
+                <title>{nodeDisplayName(node)} · {roleText(node, t)}{indicators && ` · ${indicators[node.id].detail}`}</title><circle className="graph-vertex-halo" r="39" /><circle r="27" /><text style={{ fontSize: Math.min(13, fontSize) }} textAnchor="middle" y="3">{management ? "CTRL" : "NODE"}</text>
+                <text className="graph-label" style={{ fontSize: name.size }} textAnchor="middle" y={labelY}>{name.text}</text>
+                <text className="graph-node-rate" style={{ fontSize: roles.size }} textAnchor="middle" y={labelY + fontSize * 1.65}>{roles.text}</text>
               </g>;
             })}
           </svg>;
 }
 
 function TopologyInspector({ node, link, rate, t }: { node: ClusterNode | null; link: ManagedLink | null; rate?: NodeRate; t: (zh: string, en: string) => string }) {
-  if (link) return <aside className="topology-inspector"><span className="eyebrow">{t("连接详情", "Link details")}</span><h2>{link.source.name} ↔ {link.target.name}</h2><div className={`health-badge health-badge--managed-${link.health}`}><i />{linkHealthLabel(link.health, t)}</div><dl>
-    <div><dt>{link.source.name} → {link.target.name}</dt><dd>{formatLinkRate(link, link.forwardBits, t)}</dd></div><div><dt>{link.target.name} → {link.source.name}</dt><dd>{formatLinkRate(link, link.reverseBits, t)}</dd></div>
+  if (link) return <aside className="topology-inspector"><span className="eyebrow">{t("连接详情", "Link details")}</span><h2>{nodeDisplayName(link.source)} ↔ {nodeDisplayName(link.target)}</h2><div className={`health-badge health-badge--managed-${link.health}`}><i />{linkHealthLabel(link.health, t)}</div><dl>
     <div><dt>{t("主接口", "Primary interface")}</dt><dd>{link.health === "offline" ? unavailableLabel(t) : link.primaryInterface ?? t("等待识别", "Pending detection")}</dd></div><div><dt>{t("协商速率", "Negotiated rate")}</dt><dd>{formatLinkRate(link, link.negotiatedBits, t)}</dd></div>
     <div><dt>{t("Ping 延迟", "Ping latency")}</dt><dd>{link.health === "offline" ? unavailableLabel(t) : formatLatency(link.latencyMicros, t)}</dd></div>
     <div><dt>Fallback</dt><dd>{fallbackLabel(link, t)}</dd></div><div><dt>{t("备用接口", "Fallback interfaces")}</dt><dd>{link.fallbackInterfaces.join(t("、", ", ")) || t("无", "None")}</dd></div>
     <div><dt>{t("最新采样", "Latest sample")}</dt><dd>{link.observedAt ? relativeTime(link.observedAt) : t("等待遥测", "Waiting for telemetry")}</dd></div>
   </dl></aside>;
-  if (node) return <aside className="topology-inspector"><span className="eyebrow">{t("节点详情", "Node details")}</span><h2>{node.name}</h2><div className={`vertex-kind vertex-kind--managed-${nodeVisualState(node)}`}>{node.status}</div><dl>
+  if (node) return <aside className="topology-inspector"><span className="eyebrow">{t("节点详情", "Node details")}</span><h2>{nodeDisplayName(node)}</h2><div className={`vertex-kind vertex-kind--managed-${nodeVisualState(node)}`}>{node.status}</div><dl>
     <div><dt>{t("角色", "Roles")}</dt><dd>{roleText(node, t)}</dd></div><div><dt>{t("架构", "Architecture")}</dt><dd>{node.architecture}</dd></div><div><dt>{t("接收速率", "Receive rate")}</dt><dd>{nodeAccessUnavailable(node) ? unavailableLabel(t) : formatRate(rate?.receivedBits, t)}</dd></div><div><dt>{t("发送速率", "Transmit rate")}</dt><dd>{nodeAccessUnavailable(node) ? unavailableLabel(t) : formatRate(rate?.transmittedBits, t)}</dd></div><div><dt>{t("最后在线", "Last seen")}</dt><dd>{relativeTime(node.lastSeenAt)}</dd></div>
   </dl></aside>;
   return <aside className="topology-inspector topology-inspector--empty"><div className="inspector-symbol">⌖</div><h2>{t("检查节点或连接", "Inspect a node or link")}</h2><p>{t("点击图中的节点或连接查看当前状态。", "Select a node or link in the graph to inspect its current state.")}</p></aside>;
@@ -185,25 +254,101 @@ export function nodeRate(observations: NodeResourceObservation[], inventory: Net
     return { name, addresses: info?.addresses ?? [], speedBits: info?.speedBitsPerSecond, receivedBits: valid ? (now.receivedBytes - before.receivedBytes) * 8 / seconds : undefined, transmittedBits: valid ? (now.transmittedBytes - before.transmittedBytes) * 8 / seconds : undefined };
   }).filter((item) => item.name !== "lo");
   return {
-    receivedBits: interfaces.reduce((sum, item) => sum + (item.receivedBits ?? 0), 0),
-    transmittedBits: interfaces.reduce((sum, item) => sum + (item.transmittedBits ?? 0), 0),
+    receivedBits: interfaces.some(item => item.receivedBits !== undefined) ? interfaces.reduce((sum, item) => sum + (item.receivedBits ?? 0), 0) : undefined,
+    transmittedBits: interfaces.some(item => item.transmittedBits !== undefined) ? interfaces.reduce((sum, item) => sum + (item.transmittedBits ?? 0), 0) : undefined,
     observedAt: current.observedAt, interfaces,
   };
+}
+
+function groupBy<T>(items: readonly T[], key: (item: T) => string) {
+  const groups = new Map<string, T[]>();
+  for (const item of items) {
+    const id = key(item), group = groups.get(id);
+    if (group) group.push(item);
+    else groups.set(id, [item]);
+  }
+  return groups;
 }
 
 export function buildObservedLinks(nodes: ClusterNode[], rates: Record<string, NodeRate>, topology: TopologySnapshot | null, previousPrimary: Record<string, { capacity: number; path: string }>): ManagedLink[] {
   if (nodes.length < 2 || !topology) return [];
   const links: ManagedLink[] = [];
-  for (let sourceIndex = 0; sourceIndex < nodes.length; sourceIndex += 1) {
-    for (let targetIndex = sourceIndex + 1; targetIndex < nodes.length; targetIndex += 1) {
-      const source = nodes[sourceIndex], target = nodes[targetIndex];
-      const paths = discoverPaths(
-        source, target,
-        rates[source.id]?.interfaces ?? [], rates[target.id]?.interfaces ?? [],
-        topology.routes ?? [], topology.neighbors ?? [], topology.pathProbes ?? [],
-      );
-      const selection = findPathSelection(topology, source.id, target.id);
-      const selectedEdge = selection ? topology.edges.find((edge) => edge.id === selection.primaryEdgeId) : undefined;
+  const positions = new Map(nodes.map((node, index) => [node.id, index]));
+  const candidates = nodes.map(() => new Set<number>());
+  function connect(left?: number, right?: number) {
+    if (left !== undefined && right !== undefined && left !== right) candidates[Math.min(left, right)].add(Math.max(left, right));
+  }
+  const key = (a: string, b: string) => a < b ? a + "\0" + b : b + "\0" + a;
+  const probes = groupBy(topology.pathProbes ?? [], probe => key(probe.nodeId, probe.targetNodeId));
+  for (const probe of topology.pathProbes ?? []) {
+    if (probe.reachable) connect(positions.get(probe.nodeId), positions.get(probe.targetNodeId));
+  }
+  const addresses = new Map<string, number[]>();
+  nodes.forEach((node, index) => {
+    for (const iface of rates[node.id]?.interfaces ?? []) for (const address of iface.addresses) {
+      const ip = addressOnly(address);
+      const peers = addresses.get(ip);
+      if (peers) peers.push(index);
+      else addresses.set(ip, [index]);
+    }
+  });
+  const neighbors = groupBy(topology.neighbors ?? [], item => item.nodeId);
+  for (const entry of topology.neighbors ?? []) {
+    if (usableNeighborState(entry.state)) for (const peer of addresses.get(addressOnly(entry.address)) ?? []) connect(positions.get(entry.nodeId), peer);
+  }
+  const routes = groupBy((topology.routes ?? []).filter(r => r.destination !== "0.0.0.0/0" && r.destination !== "::/0"), r => r.nodeId);
+  if (routes.size) {
+    const ipv4 = [...addresses.keys()].flatMap(address => {
+      const value = ipv4Number(address);
+      return value === undefined ? [] : [{ value, address }];
+    }).sort((a, b) => a.value - b.value);
+    for (const [nodeId, entries] of routes) {
+      const source = positions.get(nodeId);
+      if (source === undefined) continue;
+      const destinations = new Set(entries.map(route => route.destination));
+      // Route evidence must be reciprocal. The earlier endpoint alone therefore
+      // supplies every required candidate; discoverPaths verifies both interfaces.
+      const match = (address: string) => {
+        for (const peer of addresses.get(address) ?? []) if (peer > source && routes.has(nodes[peer].id)) connect(source, peer);
+      };
+      for (const destination of destinations) {
+        const range = ipv4RouteRange(destination);
+        if (!range) {
+          if (exactRoute(destination)) match(addressOnly(destination));
+          continue;
+        }
+        let low = 0, high = ipv4.length;
+        while (low < high) {
+          const mid = Math.floor((low + high) / 2);
+          if (ipv4[mid].value < range.start) low = mid + 1;
+          else high = mid;
+        }
+        for (let i = low; i < ipv4.length && ipv4[i].value <= range.end; i++) match(ipv4[i].address);
+      }
+    }
+  }
+
+  const selections = new Map<string, NonNullable<TopologySnapshot["pathSelections"]>[number]>();
+  for (const selection of topology.pathSelections ?? []) {
+    const pair = key(selection.sourceId, selection.targetId);
+    if (!selections.has(pair)) selections.set(pair, selection);
+  }
+  const edges = new Map<string, TopologySnapshot["edges"][number]>();
+  const failedCapacity = new Map<string, number>();
+  for (const edge of topology.edges) {
+    if (!edges.has(edge.id)) edges.set(edge.id, edge);
+    if (edge.health !== "critical") continue;
+    const pair = key(edge.sourceId, edge.targetId);
+    failedCapacity.set(pair, Math.max(failedCapacity.get(pair) ?? 0, edge.capacityBits ?? 0));
+  }
+  for (let i = 0; i < nodes.length; i++) {
+    for (const j of [...candidates[i]].sort((a, b) => a - b)) {
+      const source = nodes[i], target = nodes[j];
+      const pair = key(source.id, target.id);
+      const paths = discoverPaths(source, target, rates[source.id]?.interfaces ?? [], rates[target.id]?.interfaces ?? [],
+        routes, neighbors, probes.get(pair) ?? []);
+      const selection = selections.get(pair);
+      const selectedEdge = selection ? edges.get(selection.primaryEdgeId) : undefined;
       const selectedIndex = selectedEdge ? paths.findIndex((path) => pathMatchesEdge(path, selectedEdge, source.id)) : 0;
       const selected = paths[selectedIndex >= 0 ? selectedIndex : 0];
       if (!selected) continue;
@@ -211,11 +356,9 @@ export function buildObservedLinks(nodes: ClusterNode[], rates: Record<string, N
       const linkID = `${source.id}:${target.id}`;
       const health = linkHealth(source, target);
       const accessible = health !== "offline";
-      const primaryFailed = topology.edges.some((edge) => edgeConnects(edge, source.id, target.id) && edge.health === "critical" &&
-        (edge.capacityBits ?? 0) > (selected.capacityBits ?? 0)) || (previousPrimary[linkID]?.capacity ?? 0) > (selected.capacityBits ?? 0);
+      const primaryFailed = (failedCapacity.get(pair) ?? 0) > (selected.capacityBits ?? 0) || (previousPrimary[linkID]?.capacity ?? 0) > (selected.capacityBits ?? 0);
       links.push({
         id: linkID, source, target,
-        forwardBits: accessible ? selected.forwardBits : undefined, reverseBits: accessible ? selected.reverseBits : undefined,
         negotiatedBits: accessible ? selected.capacityBits : undefined, latencyMicros: accessible ? selected.latencyMicros : undefined,
         primaryInterface: accessible ? interfacePathLabel(selected) : undefined,
         primaryPath: accessible ? pathLabel(selected) : undefined,
@@ -230,8 +373,16 @@ export function buildObservedLinks(nodes: ClusterNode[], rates: Record<string, N
   return links;
 }
 
-export function aggregateBidirectionalRate(links: ManagedLink[]) {
-  return links.reduce((total, link) => total + (link.forwardBits ?? 0) + (link.reverseBits ?? 0), 0);
+export function aggregateInterfaceRates(nodes: ClusterNode[], rates: Record<string, NodeRate>) {
+  let receivedBits: number | undefined;
+  let transmittedBits: number | undefined;
+  for (const node of nodes) {
+    if (nodeAccessUnavailable(node)) continue;
+    const rate = rates[node.id];
+    if (rate?.receivedBits !== undefined) receivedBits = (receivedBits ?? 0) + rate.receivedBits;
+    if (rate?.transmittedBits !== undefined) transmittedBits = (transmittedBits ?? 0) + rate.transmittedBits;
+  }
+  return { receivedBits, transmittedBits };
 }
 
 interface DiscoveredPath {
@@ -239,9 +390,6 @@ interface DiscoveredPath {
   source: InterfaceRate;
   target: InterfaceRate;
   capacityBits?: number;
-  forwardBits?: number;
-  reverseBits?: number;
-  activity: number;
   latencyMicros?: number;
   sourceAddress?: string;
   targetAddress?: string;
@@ -252,8 +400,8 @@ function discoverPaths(
   targetNode: ClusterNode,
   sourceInterfaces: InterfaceRate[],
   targetInterfaces: InterfaceRate[],
-  routes: TopologyRoute[],
-  neighbors: TopologyNeighbor[],
+  routes: Map<string, TopologyRoute[]>,
+  neighbors: Map<string, TopologyNeighbor[]>,
   probes: NetworkPathProbe[],
 ): DiscoveredPath[] {
   const measured = measuredPaths(sourceNode, targetNode, sourceInterfaces, targetInterfaces, probes);
@@ -261,10 +409,10 @@ function discoverPaths(
   const paths: DiscoveredPath[] = [];
   for (const source of sourceInterfaces) for (const target of targetInterfaces) {
     if (source.name === "lo" || target.name === "lo") continue;
-    const directNeighbors = hasNeighborEvidence(sourceNode.id, source, target, neighbors) &&
-      hasNeighborEvidence(targetNode.id, target, source, neighbors);
-    const bidirectionalRoutes = hasRouteEvidence(sourceNode.id, source, target, routes) &&
-      hasRouteEvidence(targetNode.id, target, source, routes);
+    const directNeighbors = hasNeighborEvidence(sourceNode.id, source, target, neighbors.get(sourceNode.id) ?? []) &&
+      hasNeighborEvidence(targetNode.id, target, source, neighbors.get(targetNode.id) ?? []);
+    const bidirectionalRoutes = hasRouteEvidence(sourceNode.id, source, target, routes.get(sourceNode.id) ?? []) &&
+      hasRouteEvidence(targetNode.id, target, source, routes.get(targetNode.id) ?? []);
     if (!directNeighbors && !bidirectionalRoutes) continue;
     paths.push(makePath(source, target));
   }
@@ -321,23 +469,14 @@ function sortPaths(paths: DiscoveredPath[]) {
   return paths.sort((left, right) =>
     (right.capacityBits ?? 0) - (left.capacityBits ?? 0) ||
     (left.latencyMicros ?? Number.MAX_SAFE_INTEGER) - (right.latencyMicros ?? Number.MAX_SAFE_INTEGER) ||
-    right.activity - left.activity);
+    left.id.localeCompare(right.id));
 }
 
 function makePath(source: InterfaceRate, target: InterfaceRate): DiscoveredPath {
-  const forwardBits = pairedRate(source.transmittedBits, target.receivedBits);
-  const reverseBits = pairedRate(source.receivedBits, target.transmittedBits);
   return {
     id: `${source.name}:${target.name}`, source, target,
     capacityBits: source.speedBits && target.speedBits ? Math.min(source.speedBits, target.speedBits) : undefined,
-    forwardBits, reverseBits, activity: (forwardBits ?? 0) + (reverseBits ?? 0),
   };
-}
-
-function pairedRate(left?: number, right?: number) {
-  if (left === undefined) return right;
-  if (right === undefined) return left;
-  return Math.min(left, right);
 }
 
 function hasNeighborEvidence(nodeId: string, local: InterfaceRate, remote: InterfaceRate, neighbors: TopologyNeighbor[]) {
@@ -358,16 +497,24 @@ function usableNeighborState(state: string) {
   return !["failed", "incomplete", "noarp"].includes(state.toLowerCase());
 }
 
-function routeContainsAddress(destination: string, address: string) {
+function ipv4RouteRange(destination: string) {
   const [network, prefixText] = destination.split("/");
-  if (!network || prefixText === undefined) return addressOnly(destination) === address;
-  const prefix = Number(prefixText);
-  const networkV4 = ipv4Number(network), addressV4 = ipv4Number(address);
-  if (networkV4 !== undefined && addressV4 !== undefined && prefix > 0 && prefix <= 32) {
-    const mask = prefix === 32 ? 0xffffffff : (0xffffffff << (32 - prefix)) >>> 0;
-    return (networkV4 & mask) === (addressV4 & mask);
-  }
-  return prefix === 128 && normalizeAddress(network) === normalizeAddress(address);
+  const prefix = Number(prefixText), ip = ipv4Number(network);
+  if (ip === undefined || !(prefix > 0 && prefix <= 32)) return undefined;
+  const mask = (0xffffffff << (32 - prefix)) >>> 0;
+  const start = (ip & mask) >>> 0;
+  return { start, end: start + ((~mask) >>> 0) };
+}
+
+function exactRoute(destination: string) {
+  const [, prefix] = destination.split("/");
+  return prefix === undefined || Number(prefix) === 128;
+}
+
+function routeContainsAddress(destination: string, address: string) {
+  if (exactRoute(destination)) return addressOnly(destination) === address;
+  const range = ipv4RouteRange(destination), ip = ipv4Number(address);
+  return !!range && ip !== undefined && range.start <= ip && ip <= range.end;
 }
 
 function addressOnly(value: string) { return normalizeAddress(value.split("/")[0]); }
@@ -402,17 +549,8 @@ function ipv4Number(value: string) {
   return (((parts[0] << 24) >>> 0) + (parts[1] << 16) + (parts[2] << 8) + parts[3]) >>> 0;
 }
 
-function effectiveRoles(node: ClusterNode) { return node.roles?.length ? node.roles : ["compute"]; }
-function roleText(node: ClusterNode, t: (zh: string, en: string) => string) { return effectiveRoles(node).map((role) => t(({ management: "管理", compute: "计算", storage: "存储" }[role] ?? role), ({ management: "Management", compute: "Compute", storage: "Storage" }[role] ?? role))).join(" · "); }
+function roleText(node: ClusterNode, t: (zh: string, en: string) => string) { return effectiveNodeRoles(node).map((role) => nodeRoleLabel(role, t) ?? role).join(" · "); }
 function fallbackLabel(link: ManagedLink, t: (zh: string, en: string) => string) { return link.health === "offline" ? t("节点不可访问，备用链路状态未知", "Node unavailable; fallback status unknown") : link.fallback === "active" ? t("主链路失效，备用链路已接管", "Primary link failed; fallback is active") : link.fallback === "available" ? fallbackAvailableLabel(link.fallbackInterfaces.length, t) : t("无备用链路", "No fallback link"); }
-function findPathSelection(topology: TopologySnapshot, sourceID: string, targetID: string) {
-  return (topology.pathSelections ?? []).find((selection) =>
-    selection.sourceId === sourceID && selection.targetId === targetID ||
-    selection.sourceId === targetID && selection.targetId === sourceID);
-}
-function edgeConnects(edge: TopologySnapshot["edges"][number], sourceID: string, targetID: string) {
-  return edge.sourceId === sourceID && edge.targetId === targetID || edge.sourceId === targetID && edge.targetId === sourceID;
-}
 function pathMatchesEdge(path: DiscoveredPath, edge: TopologySnapshot["edges"][number], sourceID: string) {
   const forward = edge.sourceId === sourceID;
   const sourceInterface = forward ? edge.sourceInterface : edge.targetInterface;
@@ -423,21 +561,31 @@ function nodeAccessUnavailable(node: ClusterNode) { return ["offline", "unreacha
 function linkHealth(source: ClusterNode, target: ClusterNode): ManagedLink["health"] { return nodeAccessUnavailable(source) || nodeAccessUnavailable(target) ? "offline" : source.status === "ready" && target.status === "ready" ? "healthy" : "attention"; }
 function nodeVisualState(node: ClusterNode): "ready" | "attention" | "offline" { return nodeAccessUnavailable(node) ? "offline" : node.status === "ready" ? "ready" : "attention"; }
 function linkHealthLabel(health: ManagedLink["health"], t: (zh: string, en: string) => string) { return t(health === "healthy" ? "连接正常" : health === "attention" ? "节点受限" : "连接不可用", health === "healthy" ? "Healthy" : health === "attention" ? "Node restricted" : "Unavailable"); }
+// Conservative glyph widths keep labels within their allotted space in both
+// languages. Full names and rates remain available in accessible labels/details.
+function fitGraphLabel(value: string, preferredSize: number, maxWidth: number) {
+  const units = (text: string) => Array.from(text).reduce((sum, char) => sum + (/[^\u0000-\u00ff]/.test(char) ? 1 : .65), 0);
+  const size = Math.max(preferredSize * .8, Math.min(preferredSize, maxWidth / Math.max(1, units(value))));
+  if (units(value) * size <= maxWidth) return { text: value, size };
+  const chars = Array.from(value);
+  while (chars.length > 1 && units(chars.join("") + "…") * size > maxWidth) chars.pop();
+  return { text: chars.join("") + "…", size };
+}
+
 function layoutNodes(nodes: ClusterNode[], compact = false): Record<string, Position> {
   const result: Record<string, Position> = {};
   if (!nodes.length) return result;
-  const center = compact ? { x: 320, y: 150 } : { x: 480, y: 270 };
+  const center = compact ? { x: 320, y: 170 } : { x: 480, y: 270 };
   if (nodes.length === 1) {
     result[nodes[0].id] = center;
     return result;
   }
   nodes.forEach((node, index) => {
     const angle = index / nodes.length * Math.PI * 2 - (compact && nodes.length === 2 ? Math.PI : Math.PI / 2);
-    result[node.id] = { x: center.x + Math.cos(angle) * (compact ? 205 : 285), y: center.y + Math.sin(angle) * (compact ? 88 : 185) };
+    result[node.id] = { x: center.x + Math.cos(angle) * (compact ? 205 : 285), y: center.y + Math.sin(angle) * (compact ? 80 : 175) };
   });
   return result;
 }
-function edgeStrokeWidth(rate: number) { return !rate ? 2 : Math.min(7, 2 + Math.log10(rate + 1) * .55); }
 function formatRate(rate?: number, t?: (zh: string, en: string) => string) { return rate === undefined ? (t ? t("等待采样", "Waiting for sample") : "—") : formatBitRate(rate); }
 function unavailableLabel(t: (zh: string, en: string) => string) { return t("不可用", "Unavailable"); }
 function formatLinkRate(link: ManagedLink, rate: number | undefined, t: (zh: string, en: string) => string) { return link.health === "offline" ? unavailableLabel(t) : formatRate(rate, t); }

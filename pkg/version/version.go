@@ -10,7 +10,7 @@ const (
 
 // These values are replaced with -ldflags by release builds.
 var (
-	Version   = "1.4.1"
+	Version   = "1.7.0"
 	Commit    = "unknown"
 	BuildTime = "unknown"
 )

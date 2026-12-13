@@ -2,9 +2,15 @@
 
 [English](DEPLOYMENT.md) | [简体中文](DEPLOYMENT.zh-CN.md)
 
-适用于 XIRANG **1.4.1**。
+[按角色使用](FIELD_GUIDE.zh-CN.md) · [首次安装与升级](LIFECYCLE.zh-CN.md) · [软件、批量作业与 MPI](PARALLEL.zh-CN.md)
+
+适用于 XIRANG **1.7.0**。
 
 本指南使用预构建原生包部署控制节点或被控节点，不需要容器运行时。
+
+控制器 systemd 单元允许 `AF_NETLINK`，供 SSH、文件访问与共用网络路径策略
+查询路由。使用自定义单元的既有安装升级时也须保留此协议族；这不会授予
+`CAP_NET_ADMIN`，也不会修改宿主路由。
 
 ## 支持范围
 
@@ -15,6 +21,11 @@
 - 控制节点的 Agent 通信：TCP `8444`
 - 等待网页扫描接入的临时端口：TCP `8844`
 
+AMD64 与 ARM64 发行包使用基线指令集及 `CGO_ENABLED=0` 构建，运行时无需安装
+Go 或动态 libc 加载器。已在无 AVX 的 AMD64 CPU、Debian 11 Linux 5.10 上
+验证主控 TLS、鉴权 API 及本机 Agent 入群。原生构建仍要求启用 Landlock ABI 3
+或更高版本（Linux 6.2+），其他功能也各自依赖相应的内核与服务能力。
+
 请先按实际网络范围配置防火墙。不要将 `8444` 或 `8844` 暴露到不受信任的
 网络。
 
@@ -22,7 +33,7 @@
 
 ```bash
 git clone https://github.com/AkaseToshiyuki/XIRANG-System.git
-cd XIRANG
+cd XIRANG-System
 ./install.sh
 ```
 
@@ -37,6 +48,21 @@ cd XIRANG
 7. 安装服务并进入控制节点或被控节点初始化向导。
 
 脚本不会读取、保存或上传 sudo 密码。密码只由本机 `sudo` 程序处理。
+重新安装时会保留现有 Agent 身份。只安装文件时可使用 `--non-interactive`。
+
+软件包管理器只安装提供缺失必需工具的软件包。本地安装包无需 `curl` 或 JSON
+工具。在线下载使用 `curl`，JSON 用 `jq` 或已有 Python 3 的标准库解析。已有
+有效的 HTTPS 信任库会继续使用。完全离线时可将本地包与 `--skip-dependencies`
+一起使用以避免访问软件源。使用 `--destdir` 时，只检查当前下载、验签及暂存
+方式所需的工具。
+
+运行节点需要 SSH、NFS 客户端，以及用于源地址路径探测的 `ping` 和支持 JSON
+路由输出的 `ip`。存储节点还需要 NFS 服务端工具。仅作为 NFS 客户端的节点可
+设置 `XIRANG_NFS_CLIENT_ONLY=1`。控制节点向导使用 `flock` 安全创建 SSH 密钥，
+使用 `findmnt` 识别共享卷的文件系统。在 Ubuntu 和 Debian 上这两个命令均由
+util-linux 提供。选择控制节点角色会初始化默认共享卷和随包作业文件，选择计算
+节点角色会为主控导出的 NFS 卷留出挂载点。`lspci` 用于补充 PCI 设备名称，
+温度采集无需安装 `sensors` 命令。
 
 mTLS 证书有效期、OIDC 会话、遥测排序和用量核算要求主机具有可靠的系统时间。
 普通 NTP 已经足够，不强制要求 PTP。在有意离线的暂存环境中，可使用
@@ -56,44 +82,56 @@ TLS 握手时使用原集群 CA 重新签发该服务证书。
 安装指定 Release：
 
 ```bash
-./install.sh --version 1.4.1
+./install.sh --version RELEASE_TAG
 ```
+
+安装器默认使用公开仓库。下载私有 Release 时，将有访问权限的令牌设为环境变量
+`GH_TOKEN` 或 `GITHUB_TOKEN`，并以 `--repo OWNER/REPO` 指定仓库。
+
+```bash
+./install.sh --repo OWNER/REPO --version 1.7.0
+```
+
+固定同一版本的修订构建时，使用完整的发布标签。上例安装的产品版本为 1.7.0。
 
 安装已下载的包时，安装器会读取同目录下的 `SHA256SUMS` 和 `SHA256SUMS.sig`：
 
 ```bash
-./install.sh --archive ~/Downloads/xirang-1.4.1-linux-amd64.tar.gz
+./install.sh --archive ~/Downloads/xirang-1.7.0-linux-amd64.tar.gz
 ```
 
 如果没有校验文件，必须显式提供可信的 SHA-256：
 
 ```bash
 ./install.sh \
-  --archive ~/Downloads/xirang-1.4.1-linux-amd64.tar.gz \
+  --archive ~/Downloads/xirang-1.7.0-linux-amd64.tar.gz \
   --sha256 EXPECTED_SHA256
 ```
 
 ## Release 的信任来源
 
 每个 Release 都会发布 `SHA256SUMS.sig`，即校验清单的 Ed25519 签名。安装器在读取
-任何一条校验和之前，先用内嵌在 `install.sh` 中的公钥验证该签名；签名缺失或不匹配
+任何一条校验和之前，先按[安装流程](LIFECYCLE.zh-CN.md)使用受信的发布公钥验证该签名；签名缺失或不匹配
 时安装会中止。
 
 仅有校验和不足以建立信任：安装包和校验清单来自同一个 GitHub Release、经由同一条
 通道下发，能替换其中一个的攻击者同样能替换另一个。签名才让被替换的 Release 可被
 发现，因为伪造签名需要私钥，而私钥不会离开发布流水线。
 
-验证签名需要 OpenSSL 1.1.1 或更高版本，安装器会将其纳入自动安装的主机工具。
+可用时，安装器通过 `openssl pkeyutl -rawin` 验签。较老的系统可复用已有的
+Python 3 标准库及支持 Ed25519 的系统 `libcrypto`，包括 OpenSSL 1.1.1。两种
+方式都直接验证签名对应的原始清单，并在执行包内任何代码前完成校验。
 
 使用 `--sha256` 等同于在带外建立信任——由你自己断言一个已知摘要——因此会取代签名
-校验。离线安装，或安装签名机制引入之前发布的版本时使用该参数。
+校验。离线验签时，请一并携带同一发行版本的安装包、`SHA256SUMS` 和
+`SHA256SUMS.sig`。
 
 ## 初始化控制节点
 
 在向导中选择 `controller`，输入其他节点可访问的控制节点 IP。安装器会启动
 控制服务、注册本机 Agent，并显示网页地址。
 
-打开 `https://控制节点IP:8899`，根据页面提示创建首位管理员。初始管理员
+打开 `https://控制节点IP:8899`，输入主控数据目录的 `setup.token` 安装凭据创建首位管理员。初始管理员
 Token 位于控制节点 `/var/lib/xirang/admin.token`，文件权限仅允许服务账户读取；
 后续使用网页账户和受限 API Token。
 
@@ -114,8 +152,9 @@ XIRANG 网页账户是控制平面中的虚拟身份。注册或批准账户不�
 Linux 登录用户。管理员可在“身份管理”中为之后注册的新账户选择默认用户组，
 也可以明确不设置默认组。
 
-原生安装包只创建不可登录的服务身份。管理员网页终端以 `xirang-operator`
-运行，不具备 root 或 sudo 权限。原生任务默认从 `200000-265535` 分配只在任务
+原生安装包只创建不可登录的服务身份。网页终端使用用户输入的 SSH 用户名和密码
+登录目标节点；需在主控的 `--terminal-known-hosts` 文件预置可信主机密钥。旧版
+Agent PTY 身份 `xirang-operator` 不用于网页 SSH 连接。原生任务默认从 `200000-265535` 分配只在任务
 活动期间使用的临时数字 UID，不写入 `/etc/passwd`。可使用
 `--executor-task-uid-min` 与 `--executor-task-uid-max` 调整范围，但必须避开本机、
 LDAP 和 NFS 已使用的身份范围。
@@ -149,11 +188,11 @@ drop-in。导出源目录操作始终限制在特权辅助程序内；升级时�
 路径后，应在维护窗口重启相关服务，使新的 systemd 挂载命名空间策略生效；
 重启 Agent 前应先排空正在运行的任务。
 
-替换内置共享空间时，在控制器已有 `XIRANGD_ARGS` 中增加
-`-default-shared-space=false`，并在维护窗口重启控制器。这会停用自动重建并允许
-解除 `share_default`；参数本身不会删除共享配置或数据。先创建并验证替代空间，
-迁移所需程序文件，更新控制器的 `-job-artifact-root` 及构建目录参数，再解除原
-共享空间。未设置此参数时，默认空间仍自动管理并受到删除保护。
+主共享卷和独立 Build 卷受到保护，管理员也无法解除共享。
+控制器参数 `-default-shared-space=false` 仅控制内置共享卷的自动创建。
+源文件系统支持项目配额时，管理员可在「共享空间」中分别设置两卷的容量上限。
+
+如果迁移后的 Build 与主卷实际使用同一文件系统项目，两个卷共用一个容量上限。管理员可在 Build 卡片点击「设置共用限额」进入主卷编辑器。具有独立项目的 Build 可单独设限。
 
 以 NAS 为共享源时，先将远程文件系统挂载到准确的源路径，再登记共享空间。
 配置持久挂载和 systemd 依赖，防止 XIRANG 在未挂载的本地空目录上启动。已挂载
@@ -174,6 +213,20 @@ SSH，关闭能力不移除已有挂载。
 `visudo -cf` 验证并预先核对主机密钥。该账户仍是可信特权身份，API 所有权不构成
 直接 NFS/SSH 租户边界。迁移与故障语义见[共享存储](USAGE.zh-CN.md#配置共享空间)。
 回滚旧 Agent 前必须移除新参数；文件专用 sudo 规则不会恢复旧 SSH 挂载变更。
+
+将已登记的计算节点用作共享卷源时，先核对节点的 SSH 主机密钥与登记 ID，并在控制器运行
+`ssh-keygen -lf /var/lib/xirang/ssh/id_ed25519.pub -E sha256` 取得公钥指纹。
+升级源节点 Agent 后，在源节点的发布包解压目录运行：
+
+```sh
+sudo /usr/bin/python3 -I deploy/install/provision-file-access.py \
+  --node-id "$NODE_ID" --ssh-user "$SSH_USER" --fingerprint "$CONTROLLER_FINGERPRINT" \
+  < controller.pub
+```
+
+`SSH_USER` 为该节点已登记的非 root 管理账户，`controller.pub` 为控制器公钥。
+工具核对本机节点 ID，安装仅可执行文件操作的 SSH 强制命令，并配置上列七项 sudo 操作。
+其他密钥会保留；同一密钥已有不同权限时会报错。卷导出后，从控制器验证目录列表和容量。
 
 ## 服务检查
 

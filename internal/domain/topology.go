@@ -18,23 +18,24 @@ type TopologyVertex struct {
 }
 
 type TopologyEdge struct {
-	ID                       string    `json:"id"`
-	Type                     string    `json:"type"`
-	SourceID                 string    `json:"sourceId"`
-	TargetID                 string    `json:"targetId"`
-	SourceInterface          string    `json:"sourceInterface,omitempty"`
-	TargetInterface          string    `json:"targetInterface,omitempty"`
-	SourceAddress            string    `json:"sourceAddress,omitempty"`
-	TargetAddress            string    `json:"targetAddress,omitempty"`
-	CapacityBits             int64     `json:"capacityBits,omitempty"`
-	ObservedBits             int64     `json:"observedBits,omitempty"`
-	ObservedPacketsPerSecond float64   `json:"observedPacketsPerSecond,omitempty"`
-	DroppedPacketsPerSecond  float64   `json:"droppedPacketsPerSecond,omitempty"`
-	ErrorPacketsPerSecond    float64   `json:"errorPacketsPerSecond,omitempty"`
-	DropRatio                float64   `json:"dropRatio,omitempty"`
-	Health                   string    `json:"health,omitempty"`
-	LatencyMicros            int64     `json:"latencyMicros,omitempty"`
-	ObservedAt               time.Time `json:"observedAt"`
+	ID                       string     `json:"id"`
+	Type                     string     `json:"type"`
+	SourceID                 string     `json:"sourceId"`
+	TargetID                 string     `json:"targetId"`
+	SourceInterface          string     `json:"sourceInterface,omitempty"`
+	TargetInterface          string     `json:"targetInterface,omitempty"`
+	SourceAddress            string     `json:"sourceAddress,omitempty"`
+	TargetAddress            string     `json:"targetAddress,omitempty"`
+	CapacityBits             int64      `json:"capacityBits,omitempty"`
+	CounterObservedAt        *time.Time `json:"counterObservedAt,omitempty"`
+	ObservedBits             int64      `json:"observedBits,omitempty"`
+	ObservedPacketsPerSecond float64    `json:"observedPacketsPerSecond,omitempty"`
+	DroppedPacketsPerSecond  float64    `json:"droppedPacketsPerSecond,omitempty"`
+	ErrorPacketsPerSecond    float64    `json:"errorPacketsPerSecond,omitempty"`
+	DropRatio                float64    `json:"dropRatio,omitempty"`
+	Health                   string     `json:"health,omitempty"`
+	LatencyMicros            int64      `json:"latencyMicros,omitempty"`
+	ObservedAt               time.Time  `json:"observedAt"`
 }
 
 // NetworkPathSelection describes the control-plane choice among parallel,
@@ -102,15 +103,17 @@ type NetworkPathProbe struct {
 }
 
 type NodeTopologyReport struct {
-	MessageID     string                 `json:"messageId"`
-	NodeID        string                 `json:"nodeId"`
-	Routes        []TopologyRoute        `json:"routes,omitempty"`
-	Neighbors     []TopologyNeighbor     `json:"neighbors,omitempty"`
-	LLDPNeighbors []TopologyLLDPNeighbor `json:"lldpNeighbors,omitempty"`
-	PathProbes    []NetworkPathProbe     `json:"pathProbes,omitempty"`
-	ContentHash   string                 `json:"contentHash"`
-	ObservedAt    time.Time              `json:"observedAt"`
-	ReceivedAt    time.Time              `json:"receivedAt"`
+	PartialProbeWindow        bool                   `json:"partialProbeWindow,omitempty"`
+	InvalidatedProbeTargetIDs []string               `json:"invalidatedProbeTargetIds,omitempty"`
+	MessageID                 string                 `json:"messageId"`
+	NodeID                    string                 `json:"nodeId"`
+	Routes                    []TopologyRoute        `json:"routes,omitempty"`
+	Neighbors                 []TopologyNeighbor     `json:"neighbors,omitempty"`
+	LLDPNeighbors             []TopologyLLDPNeighbor `json:"lldpNeighbors,omitempty"`
+	PathProbes                []NetworkPathProbe     `json:"pathProbes,omitempty"`
+	ContentHash               string                 `json:"contentHash"`
+	ObservedAt                time.Time              `json:"observedAt"`
+	ReceivedAt                time.Time              `json:"receivedAt"`
 }
 
 type TopologySnapshot struct {

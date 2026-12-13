@@ -14,12 +14,20 @@ func registerTerminalRoutes(mux *http.ServeMux, service *terminal.Service, admin
 	mux.HandleFunc("POST /api/v1/terminal/tickets", requireAuthenticated(adminToken, func(writer http.ResponseWriter, request *http.Request) {
 		var input struct {
 			NodeID string `json:"nodeId"`
+			JobID  string `json:"jobId,omitempty"`
 		}
 		if err := decodeJSON(writer, request, &input); err != nil {
 			writeError(writer, err)
 			return
 		}
-		ticket, expiresAt, err := service.Issue(request.Context(), input.NodeID, requestPrincipal(request))
+		var ticket string
+		var expiresAt time.Time
+		var err error
+		if input.JobID != "" {
+			ticket, expiresAt, err = service.IssueManaged(request.Context(), input.JobID, requestPrincipal(request))
+		} else {
+			ticket, expiresAt, err = service.Issue(request.Context(), input.NodeID, requestPrincipal(request))
+		}
 		if err != nil {
 			writeError(writer, err)
 			return
@@ -29,7 +37,7 @@ func registerTerminalRoutes(mux *http.ServeMux, service *terminal.Service, admin
 	mux.HandleFunc("GET /api/v1/terminal/connect", service.Connect)
 }
 
-func registerAccessRoutes(mux *http.ServeMux, service *identity.AccessService, jobs JobManager, terminals *terminal.Service, adminToken string) {
+func registerAccessRoutes(mux *http.ServeMux, service *identity.AccessService, jobs JobManager, terminals *terminal.Service, adminToken, setupToken string) {
 	mux.HandleFunc("GET /api/v1/setup/status", func(writer http.ResponseWriter, request *http.Request) {
 		required, err := service.SetupRequired(request.Context())
 		if err != nil {
@@ -39,6 +47,10 @@ func registerAccessRoutes(mux *http.ServeMux, service *identity.AccessService, j
 		writeJSON(writer, http.StatusOK, map[string]bool{"setupRequired": required})
 	})
 	mux.HandleFunc("POST /api/v1/setup/admin", func(writer http.ResponseWriter, request *http.Request) {
+		if setupToken == "" || !identity.AuthenticateBearer(request.Header.Get("Authorization"), setupToken) {
+			writeError(writer, identity.ErrUnauthorized)
+			return
+		}
 		var payload identity.LocalCredentials
 		if err := decodeJSON(writer, request, &payload); err != nil {
 			writeError(writer, err)
@@ -111,12 +123,43 @@ func registerAccessRoutes(mux *http.ServeMux, service *identity.AccessService, j
 		writeJSON(writer, http.StatusOK, map[string]any{"items": tokens})
 	}))
 	mux.HandleFunc("GET /api/v1/access/users", requireAuthenticated(adminToken, func(writer http.ResponseWriter, request *http.Request) {
+		if requestPrincipal(request).Role != "admin" {
+			writeError(writer, identity.ErrForbidden)
+			return
+		}
+		writer.Header().Set("Cache-Control", "no-store")
 		users, err := service.ListUsers(request.Context())
 		if err != nil {
 			writeError(writer, err)
 			return
 		}
 		writeJSON(writer, http.StatusOK, map[string]any{"items": users})
+	}))
+	mux.HandleFunc("PUT /api/v1/access/users/{id}/email", requireAuthenticated(adminToken, func(w http.ResponseWriter, r *http.Request) {
+		actor := requestPrincipal(r)
+		if actor.Role != "admin" {
+			writeError(w, identity.ErrForbidden)
+			return
+		}
+		var body struct {
+			ExpectedEmail *string `json:"expectedEmail"`
+			Email         *string `json:"email"`
+		}
+		if err := decodeJSON(w, r, &body); err != nil {
+			writeError(w, err)
+			return
+		}
+		if body.Email == nil || body.ExpectedEmail == nil {
+			writeError(w, identity.ErrInvalid)
+			return
+		}
+		user, err := service.SetManagedEmail(r.Context(), actor, r.PathValue("id"), *body.ExpectedEmail, *body.Email)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, user)
 	}))
 	mux.HandleFunc("PATCH /api/v1/access/users/{id}", requireAuthenticated(adminToken, func(writer http.ResponseWriter, request *http.Request) {
 		var payload struct {
@@ -129,6 +172,13 @@ func registerAccessRoutes(mux *http.ServeMux, service *identity.AccessService, j
 			return
 		}
 		user, err := service.UpdateUser(request.Context(), request.PathValue("id"), payload.Status, payload.Role, requestPrincipal(request))
+		if err == nil && terminals != nil {
+			if user.Status != domain.UserStatusActive {
+				terminals.TerminateUsers([]string{user.ID})
+			} else if payload.Role == "user" {
+				terminals.TerminateManagementUser(user.ID)
+			}
+		}
 		if err == nil && payload.GroupIDs != nil {
 			user, err = service.PutUserGroups(request.Context(), request.PathValue("id"), payload.GroupIDs, requestPrincipal(request))
 		}
@@ -137,6 +187,36 @@ func registerAccessRoutes(mux *http.ServeMux, service *identity.AccessService, j
 			return
 		}
 		writeJSON(writer, http.StatusOK, user)
+	}))
+	mux.HandleFunc("DELETE /api/v1/access/users/{id}/directory-entry", requireAuthenticated(adminToken, func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Username   string `json:"username"`
+			ComputeUID uint32 `json:"computeUid"`
+		}
+		if err := decodeJSON(w, r, &body); err != nil {
+			writeError(w, err)
+			return
+		}
+		if err := service.RemoveRetiredDirectoryEntry(r.Context(), r.PathValue("id"), body.Username, body.ComputeUID, requestPrincipal(r)); err != nil {
+			writeError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	mux.HandleFunc("POST /api/v1/access/users/{id}/purge-retired-data", requireAuthenticated(adminToken, func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Username   string `json:"username"`
+			ComputeUID uint32 `json:"computeUid"`
+		}
+		if err := decodeJSON(w, r, &body); err != nil {
+			writeError(w, err)
+			return
+		}
+		if err := service.RequestRetiredDataPurge(r.Context(), r.PathValue("id"), body.Username, body.ComputeUID, requestPrincipal(r)); err != nil {
+			writeError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
 	}))
 	mux.HandleFunc("GET /api/v1/access/groups", requireAuthenticated(adminToken, func(writer http.ResponseWriter, request *http.Request) {
 		groups, err := service.ListUserGroups(request.Context())
@@ -290,6 +370,9 @@ func registerAccessRoutes(mux *http.ServeMux, service *identity.AccessService, j
 	}))
 	mux.HandleFunc("POST /api/v1/access/tokens/{id}/revoke", requireAuthenticated(adminToken, func(writer http.ResponseWriter, request *http.Request) {
 		token, err := service.RevokeToken(request.Context(), request.PathValue("id"), requestPrincipal(request))
+		if err == nil && terminals != nil {
+			terminals.TerminateCredential(token.ID)
+		}
 		if err != nil {
 			writeError(writer, err)
 			return

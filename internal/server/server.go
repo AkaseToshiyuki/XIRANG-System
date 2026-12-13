@@ -20,9 +20,13 @@ import (
 	"github.com/xirang-grid/xirang/internal/enrollment"
 	"github.com/xirang-grid/xirang/internal/hosthealth"
 	"github.com/xirang-grid/xirang/internal/identity"
+	"github.com/xirang-grid/xirang/internal/interactive"
+	"github.com/xirang-grid/xirang/internal/mailnotify"
 	"github.com/xirang-grid/xirang/internal/networkhealth"
+	"github.com/xirang-grid/xirang/internal/nodepower"
 	"github.com/xirang-grid/xirang/internal/scheduler"
 	"github.com/xirang-grid/xirang/internal/terminal"
+	"github.com/xirang-grid/xirang/internal/webupdate"
 	"github.com/xirang-grid/xirang/pkg/version"
 )
 
@@ -94,6 +98,7 @@ type QueueManager interface {
 }
 
 type AccountingManager interface {
+	PersonalBill(context.Context, string, string) (domain.PersonalBill, error)
 	Summary(context.Context, string, string, string) (domain.UsageSummary, error)
 	UserSummaries(context.Context, string, string) ([]domain.UsageSummary, error)
 	Rates(context.Context) ([]domain.BillingRate, error)
@@ -135,6 +140,7 @@ type batchJobPlanner interface {
 }
 
 type BackupManager interface {
+	Inventory(context.Context) ([]backup.Manifest, error)
 	Create(context.Context) (backup.Manifest, error)
 	List(context.Context) ([]backup.Manifest, error)
 	Verify(context.Context, string) (backup.Manifest, error)
@@ -145,6 +151,7 @@ type SharedSpaceManager interface {
 	Apply(context.Context, domain.SharedSpace) (domain.SharedSpace, error)
 	Delete(context.Context, string) error
 	ListFiles(context.Context, string, string, domain.Principal) ([]domain.SharedFile, error)
+	DownloadDirectory(context.Context, string, string, domain.Principal, io.Writer) error
 	DownloadFile(context.Context, string, string, domain.Principal, io.Writer) error
 	UploadFile(context.Context, string, string, domain.Principal, io.Reader) error
 	CreateDirectory(context.Context, string, string, domain.Principal) error
@@ -158,6 +165,12 @@ type TelemetryIntervalManager interface {
 }
 
 type Config struct {
+	Maintenance        *MaintenanceService
+	StateArchive       StateArchiveManager
+	LogRetention       LogRetentionStore
+	Mail               *mailnotify.Service
+	NodePower          *nodepower.Service
+	ComputeAccounts    ComputeAccountStore
 	AlertPolicy        *alertpolicy.Service
 	HostHealth         *hosthealth.Service
 	Branding           *branding.Service
@@ -166,6 +179,7 @@ type Config struct {
 	Enrollment         *enrollment.Service
 	JoinTokens         *enrollment.JoinTokenManager
 	AdminToken         string
+	SetupToken         string
 	TLSConfig          *tls.Config
 	Commands           CommandQueue
 	NodeEvents         *NodeEventBroker
@@ -185,10 +199,12 @@ type Config struct {
 	Backups            BackupManager
 	SharedSpaces       SharedSpaceManager
 	Terminal           *terminal.Service
+	Interactive        *interactive.Controller
 	TelemetryIntervals TelemetryIntervalManager
 	ExternalState      bool
 	ArtifactRoot       string
 	WebRoot            string
+	WebUpdates         *webupdate.Service
 }
 
 type Server struct {
@@ -203,8 +219,14 @@ func New(config Config) *Server {
 		logger = slog.Default()
 	}
 	mux := http.NewServeMux()
+	if config.Maintenance != nil {
+		registerMaintenanceRoutes(mux, config.Maintenance, config.AdminToken)
+	}
 	if config.NetworkPaths != nil {
 		registerNetworkPathRoutes(mux, config.NetworkPaths, config.Enrollment, config.AdminToken)
+	}
+	if config.NodePower != nil {
+		registerPowerRoutes(mux, config.NodePower, config.AdminToken)
 	}
 	if config.HostHealth != nil {
 		registerHostHealthRoutes(mux, config.HostHealth, config.Enrollment, config.Commands, config.AdminToken)
@@ -266,6 +288,9 @@ func New(config Config) *Server {
 	if config.Terminal != nil {
 		features = append(features, "administrator-node-terminal")
 	}
+	if config.Interactive != nil {
+		features = append(features, "managed-interactive-terminal")
+	}
 	if config.TelemetryIntervals != nil {
 		features = append(features, "dynamic-agent-telemetry-interval")
 	}
@@ -296,7 +321,10 @@ func New(config Config) *Server {
 		})
 	})
 	if config.Enrollment != nil {
-		registerEnrollmentRoutes(mux, config.Enrollment, config.JoinTokens, config.AdminToken, config.Commands, config.NodeEvents)
+		if config.ComputeAccounts != nil {
+			registerComputeAccounts(mux, config.ComputeAccounts, config.Enrollment)
+		}
+		registerEnrollmentRoutes(mux, config.Enrollment, config.JoinTokens, config.AdminToken, config.Commands, config.NodeEvents, config.Maintenance)
 	}
 	if config.Telemetry != nil {
 		registerTelemetryRoutes(mux, config.Telemetry, config.AdminToken)
@@ -320,7 +348,7 @@ func New(config Config) *Server {
 		registerNotificationRoutes(mux, config.Notifications, config.AdminToken)
 	}
 	if config.Jobs != nil {
-		registerJobRoutes(mux, config.Jobs, config.Builds, config.SharedSpaces, config.Access, config.AdminToken)
+		registerJobRoutes(mux, config.Jobs, config.Builds, config.SharedSpaces, config.Access, config.Interactive, config.AdminToken)
 	}
 	if config.JobTemplates != nil {
 		registerJobTemplateRoutes(mux, config.JobTemplates, config.AdminToken)
@@ -337,8 +365,18 @@ func New(config Config) *Server {
 	if serviceAvailable(config.Builds) {
 		registerBuildRoutes(mux, config.Builds, config.AdminToken)
 	}
+	if config.StateArchive != nil {
+		registerStateArchive(mux, config.StateArchive, config.AdminToken)
+	}
+	if config.LogRetention != nil {
+		registerLogRetentionRoutes(mux, config.LogRetention, config.AdminToken)
+	}
+	if config.Mail != nil {
+		registerNotificationMailRoutes(mux, config.Mail, config.AdminToken)
+	}
 	if config.Access != nil {
-		registerAccessRoutes(mux, config.Access, config.Jobs, config.Terminal, config.AdminToken)
+		registerAccountMailRoutes(mux, config.Access, config.Terminal, config.AdminToken)
+		registerAccessRoutes(mux, config.Access, config.Jobs, config.Terminal, config.AdminToken, config.SetupToken)
 	}
 	if config.Backups != nil {
 		registerBackupRoutes(mux, config.Backups, config.AdminToken)
@@ -349,6 +387,9 @@ func New(config Config) *Server {
 	if config.Terminal != nil {
 		registerTerminalRoutes(mux, config.Terminal, config.AdminToken)
 	}
+	if config.Interactive != nil {
+		registerInteractiveRoutes(mux, config.Interactive, config.AdminToken)
+	}
 	if config.TelemetryIntervals != nil {
 		registerTelemetryIntervalRoutes(mux, config.TelemetryIntervals, config.AdminToken)
 	}
@@ -356,16 +397,22 @@ func New(config Config) *Server {
 		registerArtifactRoutes(mux, config.ArtifactRoot, config.Enrollment, config.Builds, config.AdminToken)
 	}
 	if config.WebRoot != "" {
-		registerWebRoutes(mux, config.WebRoot)
+		registerWebRoutes(mux, config.WebRoot, config.WebUpdates)
+		registerWebUpdateRoutes(mux, config.WebUpdates, config.AdminToken, logger)
 	}
 
 	boundedStreams := streamLimitMiddleware(256, 8, 30*time.Minute, mux)
 	// The password endpoints sit behind a second, much tighter bucket: five
 	// attempts then one every five seconds, which is unremarkable for a person
 	// signing in and ruinous for a guessing loop.
-	credentialLimited := throttleMiddleware(0.2, 5, "too many credential attempts", credentialThrottleRoute,
-		loggingMiddleware(logger, accessMiddleware(config.Access, config.AdminToken, boundedStreams)))
-	handler := requestIDMiddleware(securityHeadersMiddleware(rateLimitMiddleware(20, 40, credentialLimited)))
+	credentialLimited := throttleMiddleware(0.2, 5, "too many credential attempts", func(r *http.Request) string {
+		if credentialThrottleRoute(r.Method, r.URL.Path) {
+			return peerKey(r)
+		}
+		return ""
+	},
+		loggingMiddleware(logger, accessMiddleware(config.Access, config.AdminToken, readAccountLimit(boundedStreams))))
+	handler := requestIDMiddleware(securityHeadersMiddleware(managementIngress(credentialLimited)))
 	return &Server{httpServer: &http.Server{
 		Addr:              config.Address,
 		Handler:           handler,

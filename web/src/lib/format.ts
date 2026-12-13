@@ -1,15 +1,17 @@
 import type { NodeResourceObservation } from "../api/contracts";
 
-export function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes < 0) return "—";
-  const units = ["B", "K", "M", "G", "T"];
-  let value = bytes;
+function formatScaled(value: number | undefined, base: number, units: string[], separator = ""): string {
+  if (value === undefined || !Number.isFinite(value) || value < 0) return "—";
   let unit = 0;
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024;
+  while (value >= base && unit < units.length - 1) {
+    value /= base;
     unit++;
   }
-  return `${value.toFixed(value >= 10 || unit === 0 ? 0 : 1)}${units[unit]}`;
+  return `${value.toFixed(value >= 10 || unit === 0 ? 0 : 1)}${separator}${units[unit]}`;
+}
+
+export function formatBytes(bytes: number | undefined): string {
+  return formatScaled(bytes, 1024, ["B", "K", "M", "G", "T"]);
 }
 
 export function formatByteRate(bytesPerSecond: number): string {
@@ -22,15 +24,7 @@ export function formatCoreCount(milliCpu: number): string {
 }
 
 export function formatBitRate(bitsPerSecond: number): string {
-  if (!Number.isFinite(bitsPerSecond) || bitsPerSecond < 0) return "—";
-  const units = ["bit/s", "Kbit/s", "Mbit/s", "Gbit/s", "Tbit/s"];
-  let value = bitsPerSecond;
-  let unit = 0;
-  while (value >= 1000 && unit < units.length - 1) {
-    value /= 1000;
-    unit++;
-  }
-  return `${value.toFixed(value >= 10 || unit === 0 ? 0 : 1)} ${units[unit]}`;
+  return formatScaled(bitsPerSecond, 1000, ["bit/s", "Kbit/s", "Mbit/s", "Gbit/s", "Tbit/s"], " ");
 }
 
 export function percentage(used: number, capacity: number): number {
@@ -38,9 +32,12 @@ export function percentage(used: number, capacity: number): number {
   return Math.max(0, Math.min(100, used / capacity * 100));
 }
 
-export function formatPercent(used: number, capacity: number): string {
-  if (capacity <= 0) return "—";
-  return `${percentage(used, capacity).toFixed(0)}%`;
+export function formatWholePercent(value: number): string {
+  return `${value.toFixed(0)}%`;
+}
+
+export function shortID(value: string, limit = 20): string {
+  return value.length > limit ? `${value.slice(0, limit - 3)}…` : value;
 }
 
 export function networkBytesPerSecond(observations: NodeResourceObservation[]): number | undefined {
@@ -71,8 +68,20 @@ export function relativeTime(value: string): string {
   return `${Math.floor(elapsed / 86_400_000)}d ago`;
 }
 
-export function clockTime(value: string): string {
+function clockTime(value: string): string {
   const date = new Date(value);
   if (!Number.isFinite(date.getTime())) return "—";
   return [date.getHours(), date.getMinutes(), date.getSeconds()].map((part) => String(part).padStart(2, "0")).join(":");
+}
+
+export function formatLastUpdate(value: string, t: (zh: string, en: string) => string): string {
+  if (!value) return t("等待更新", "Waiting for update");
+  const time = clockTime(value);
+  return t(`更新于 ${time}`, `Updated at ${time}`);
+}
+
+export function localDateTime(value?: string): string {
+  if (!value) return "";
+  const date = new Date(value);
+  return new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
 }

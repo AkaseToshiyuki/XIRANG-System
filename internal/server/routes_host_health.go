@@ -35,6 +35,21 @@ func registerHostHealthRoutes(mux *http.ServeMux, service *hosthealth.Service, n
 			next(writer, request)
 		})
 	}
+	fleet := fleetView{revisions: service.FleetRevisions()}
+	mux.HandleFunc("GET /api/v1/health/fleet", requireAuthenticated(adminToken, func(writer http.ResponseWriter, request *http.Request) {
+		if requestPrincipal(request).Role != "admin" {
+			writeError(writer, identity.ErrForbidden)
+			return
+		}
+		ids, err := fleetNodeIDs(request)
+		if err != nil {
+			writeError(writer, err)
+			return
+		}
+		fleet.serve(writer, request, ids, func(ctx context.Context, nodes []string) (any, error) {
+			return service.RegisteredNodeHealth(ctx, nodes)
+		})
+	}))
 	mux.HandleFunc("GET /api/v1/nodes/{id}/health", admin(func(writer http.ResponseWriter, request *http.Request) {
 		value, err := service.Get(request.Context(), request.PathValue("id"))
 		if err != nil {

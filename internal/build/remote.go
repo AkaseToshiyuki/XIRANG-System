@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"sort"
 	"sync"
+	"time"
 
 	xirangv1 "github.com/xirang-grid/xirang/gen/xirang/v1"
 	"github.com/xirang-grid/xirang/internal/domain"
@@ -24,9 +25,10 @@ type RemoteCommandQueue interface {
 }
 
 type remoteResult struct {
-	logs   string
-	digest string
-	err    error
+	observedAt time.Time
+	logs       string
+	digest     string
+	err        error
 }
 
 type remotePending struct {
@@ -118,7 +120,7 @@ func (pool *RemotePool) ReportUpdate(nodeID string, update *xirangv1.NativeBuild
 	if !ok || pending.nodeID != nodeID {
 		return nil
 	}
-	result := remoteResult{logs: update.LogTail, digest: update.OutputSha256}
+	result := remoteResult{observedAt: update.OccurredAt.AsTime(), logs: update.LogTail, digest: update.OutputSha256}
 	switch update.State {
 	case xirangv1.NativeBuildState_NATIVE_BUILD_STATE_SUCCEEDED:
 	case xirangv1.NativeBuildState_NATIVE_BUILD_STATE_FAILED:
@@ -183,14 +185,21 @@ func capabilitiesFromReport(items []*xirangv1.ToolchainCapability) []domain.Tool
 }
 
 type remoteRunner struct {
-	pool     *RemotePool
-	nodeID   string
-	worker   domain.BuildWorker
-	digestMu sync.Mutex
-	digest   string
+	observedAt time.Time
+	pool       *RemotePool
+	nodeID     string
+	worker     domain.BuildWorker
+	digestMu   sync.Mutex
+	digest     string
 }
 
 func (runner *remoteRunner) Worker() domain.BuildWorker { return runner.worker }
+
+func (runner *remoteRunner) LogsObservedAt() time.Time {
+	runner.digestMu.Lock()
+	defer runner.digestMu.Unlock()
+	return runner.observedAt
+}
 
 func (runner *remoteRunner) OutputDigest() string {
 	runner.digestMu.Lock()
@@ -237,7 +246,7 @@ func (runner *remoteRunner) Run(ctx context.Context, workspace string, recipe do
 	select {
 	case completed := <-result:
 		runner.digestMu.Lock()
-		runner.digest = completed.digest
+		runner.digest, runner.observedAt = completed.digest, completed.observedAt
 		runner.digestMu.Unlock()
 		return completed.logs, completed.err
 	case <-ctx.Done():

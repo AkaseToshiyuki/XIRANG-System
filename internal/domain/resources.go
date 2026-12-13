@@ -3,6 +3,7 @@ package domain
 import (
 	"errors"
 	"fmt"
+	"math"
 )
 
 // ResourceVector is the scheduler's canonical consumable-resource representation.
@@ -43,6 +44,40 @@ func (available ResourceVector) Fits(requested ResourceVector) bool {
 		}
 	}
 	return true
+}
+
+// ExceededDeviceQuota preserves the scope of legacy DRM quotas across the
+// introduction of a distinct resource for AMD compute render devices.
+// Capacity and leases still use disjoint resource keys.
+func (usage ResourceVector) ExceededDeviceQuota(limits map[string]int64) (name string, used int64, exceeded bool) {
+	for resource, limit := range limits {
+		if limit <= 0 {
+			continue
+		}
+		count := usage.Devices[resource]
+		if resource == "xirang.io/drm-render" {
+			amd := usage.Devices[AMDResource]
+			if amd > math.MaxInt64-count {
+				return resource, math.MaxInt64, true
+			}
+			count += amd
+		}
+		if count > limit {
+			return resource, count, true
+		}
+	}
+	return "", 0, false
+}
+
+// WithinQuota checks nonzero limits; omitted resources are unlimited.
+func (usage ResourceVector) WithinQuota(quota ResourceVector) bool {
+	if quota.MilliCPU > 0 && usage.MilliCPU > quota.MilliCPU ||
+		quota.MemoryBytes > 0 && usage.MemoryBytes > quota.MemoryBytes ||
+		quota.EphemeralStorageBytes > 0 && usage.EphemeralStorageBytes > quota.EphemeralStorageBytes {
+		return false
+	}
+	_, _, exceeded := usage.ExceededDeviceQuota(quota.Devices)
+	return !exceeded
 }
 
 // Subtract returns remaining resources and refuses an underflow.

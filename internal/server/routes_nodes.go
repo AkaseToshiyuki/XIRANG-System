@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/hex"
@@ -87,7 +88,7 @@ func registerDiscoveryRoutes(mux *http.ServeMux, manager DiscoveryManager, admin
 	}))
 }
 
-func registerEnrollmentRoutes(mux *http.ServeMux, service *enrollment.Service, joinTokens *enrollment.JoinTokenManager, adminToken string, commands CommandQueue, events *NodeEventBroker) {
+func registerEnrollmentRoutes(mux *http.ServeMux, service *enrollment.Service, joinTokens *enrollment.JoinTokenManager, adminToken string, commands CommandQueue, events *NodeEventBroker, maintenance *MaintenanceService) {
 	mux.HandleFunc("GET /api/v1/enrollment/ca", func(writer http.ResponseWriter, _ *http.Request) {
 		caPEM, err := service.CACertificatePEM()
 		if err != nil {
@@ -184,6 +185,25 @@ func registerEnrollmentRoutes(mux *http.ServeMux, service *enrollment.Service, j
 		}
 		writeJSON(writer, http.StatusOK, node)
 	}))
+	mux.HandleFunc("PUT /api/v1/nodes/{id}/display-name", requireAuthenticated(adminToken, func(writer http.ResponseWriter, request *http.Request) {
+		var payload struct {
+			DisplayName *string `json:"displayName"`
+		}
+		if err := decodeJSON(writer, request, &payload); err != nil {
+			writeError(writer, err)
+			return
+		}
+		if payload.DisplayName == nil {
+			writeError(writer, enrollment.ErrInvalidRequest)
+			return
+		}
+		node, err := service.SetNodeDisplayName(request.Context(), request.PathValue("id"), *payload.DisplayName, requestPrincipal(request))
+		if err != nil {
+			writeError(writer, err)
+			return
+		}
+		writeJSON(writer, http.StatusOK, node)
+	}))
 	mux.HandleFunc("PUT /api/v1/nodes/{id}/configuration", requireAuthenticated(adminToken, func(writer http.ResponseWriter, request *http.Request) {
 		var payload struct {
 			Roles             []domain.NodeRole `json:"roles"`
@@ -251,24 +271,21 @@ func registerEnrollmentRoutes(mux *http.ServeMux, service *enrollment.Service, j
 			writeError(writer, err)
 			return
 		}
-		desired, protocolMode, ok := parseNodeMode(input.Mode)
+		desired, _, ok := parseNodeMode(input.Mode)
 		if !ok {
 			writeError(writer, fmt.Errorf("%w: mode must be ready, cordoned, or draining", enrollment.ErrInvalidRequest))
 			return
 		}
-		commandID := "command_" + randomIdentifier()
-		node, err := service.RequestNodeMode(request.Context(), request.PathValue("id"), desired, commandID)
+		var node domain.Node
+		var commandID string
+		id := request.PathValue("id")
+		err := maintenance.manualMode(request.Context(), id, func() error {
+			var err error
+			node, commandID, err = sendNodeMode(request.Context(), service, commands, id, desired, input.Reason, "command_")
+			return err
+		})
 		if err != nil {
 			writeError(writer, err)
-			return
-		}
-		message := &xirangv1.ControlMessage{
-			MessageId: commandID, SentAt: timestamppb.Now(),
-			Payload: &xirangv1.ControlMessage_SetNodeMode{SetNodeMode: &xirangv1.SetNodeMode{Mode: protocolMode, Reason: input.Reason}},
-		}
-		if err := commands.Enqueue(node.ID, message); err != nil {
-			_, _ = service.ConfirmNodeMode(request.Context(), node.ID, commandID, false, "command enqueue failed")
-			writeError(writer, enrollment.ErrUnavailable)
 			return
 		}
 		writeJSON(writer, http.StatusAccepted, map[string]any{"commandId": commandID, "node": node})
@@ -359,10 +376,10 @@ func registerEnrollmentRoutes(mux *http.ServeMux, service *enrollment.Service, j
 			writer.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 			writer.Header().Set("Cache-Control", "no-cache, no-transform")
 			writer.Header().Set("X-Accel-Buffering", "no")
+			updates := events.Subscribe(request.Context())
 			writer.WriteHeader(http.StatusOK)
 			_, _ = io.WriteString(writer, ": connected\n\n")
 			flusher.Flush()
-			updates := events.Subscribe(request.Context())
 			keepalive := time.NewTicker(15 * time.Second)
 			defer keepalive.Stop()
 			for {
@@ -412,4 +429,19 @@ func parseNodeMode(value string) (domain.NodeStatus, xirangv1.NodeMode, bool) {
 	default:
 		return "", xirangv1.NodeMode_NODE_MODE_UNSPECIFIED, false
 	}
+}
+
+func sendNodeMode(ctx context.Context, service *enrollment.Service, commands CommandQueue, id string, desired domain.NodeStatus, reason, prefix string) (domain.Node, string, error) {
+	commandID := prefix + randomIdentifier()
+	node, err := service.RequestNodeMode(ctx, id, desired, commandID)
+	if err != nil {
+		return node, commandID, err
+	}
+	_, mode, _ := parseNodeMode(string(desired))
+	message := &xirangv1.ControlMessage{MessageId: commandID, SentAt: timestamppb.Now(), Payload: &xirangv1.ControlMessage_SetNodeMode{SetNodeMode: &xirangv1.SetNodeMode{Mode: mode, Reason: reason}}}
+	if err = commands.Enqueue(node.ID, message); err != nil {
+		_, _ = service.ConfirmNodeMode(ctx, node.ID, commandID, false, "command enqueue failed")
+		return node, commandID, enrollment.ErrUnavailable
+	}
+	return node, commandID, nil
 }

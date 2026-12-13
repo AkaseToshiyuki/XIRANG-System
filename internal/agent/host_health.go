@@ -1,13 +1,11 @@
 package agent
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/csv"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -36,26 +34,46 @@ type hostHealthCollector struct {
 	ipmi            string
 	ipmiArgs        []string
 	ipmiError       string
+	ipmiAbsent      bool
 	identify        bool
 	run             healthCommand
 	selListFailure  string
 	selListRetryAt  time.Time
+	journalRows     journalReader
 	journalState    *journalCheckpoint
+	journalWindow   journalWindow
+	selState        *selCheckpoint
+	stateDirectory  string
 }
 
-func configuredHostHealth() *hostHealthCollector {
-	collector := &hostHealthCollector{run: runHealthCommand, journalDisabled: os.Getenv("XIRANG_SYSTEM_EVENTS") == "disabled"}
+func configuredHostHealth(stateDirectory string) *hostHealthCollector {
+	collector := configuredHostHealthAt("/")
+	collector.stateDirectory = stateDirectory
+	return collector
+}
+
+// A firmware-described BMC without a usable device or utility is also
+// actionable. A machine with no interface or configuration has no IPMI source.
+func configuredHostHealthAt(root string) *hostHealthCollector {
+	collector := &hostHealthCollector{run: runHealthCommand, selState: &selCheckpoint{}, journalDisabled: os.Getenv("XIRANG_SYSTEM_EVENTS") == "disabled"}
 	if !collector.journalDisabled {
 		collector.journal, _ = exec.LookPath("journalctl")
 	}
 	collector.ipmi = strings.TrimSpace(os.Getenv("XIRANG_IPMI_TOOL"))
 	host := strings.TrimSpace(os.Getenv("XIRANG_BMC_HOST"))
+	identifyEnabled := os.Getenv("XIRANG_BMC_ALLOW_IDENTIFY") == "true"
 	if collector.ipmi == "" {
-		for _, path := range []string{"/dev/ipmi0", "/dev/ipmi/0", "/dev/ipmidev/0"} {
-			if _, err := os.Stat(path); err == nil {
-				collector.ipmi, _ = exec.LookPath("ipmitool")
-				break
+		evidence, probeErr := detectIPMI(root)
+		switch {
+		case host != "" || evidence || identifyEnabled:
+			collector.ipmi, _ = exec.LookPath("ipmitool")
+			if collector.ipmi == "" {
+				collector.ipmiError = "IPMI interface detected or configured; ipmitool is unavailable"
 			}
+		case probeErr != nil:
+			collector.ipmiError = "Local IPMI interface discovery failed; check device and firmware visibility"
+		default:
+			collector.ipmiAbsent = true
 		}
 	}
 	if collector.ipmi != "" && !filepath.IsAbs(collector.ipmi) {
@@ -73,8 +91,46 @@ func configuredHostHealth() *hostHealthCollector {
 	} else if os.Getenv("XIRANG_BMC_USERNAME") != "" || os.Getenv("XIRANG_BMC_PASSWORD_FILE") != "" {
 		collector.ipmiError = "Remote BMC credentials require XIRANG_BMC_HOST"
 	}
-	collector.identify = collector.ipmi != "" && collector.ipmiError == "" && os.Getenv("XIRANG_BMC_ALLOW_IDENTIFY") == "true"
+	collector.identify = collector.ipmi != "" && collector.ipmiError == "" && identifyEnabled
 	return collector
+}
+
+func detectIPMI(root string) (bool, error) {
+	var probeErr error
+	for _, probe := range []struct{ directory, name string }{
+		{"dev", "ipmi[0-9]*"}, {"dev/ipmi", "[0-9]*"}, {"dev/ipmidev", "[0-9]*"},
+		{"sys/class/ipmi", "ipmi[0-9]*"}, {"sys/firmware/dmi/entries", "38-*"},
+		{"sys/bus/platform/devices", "ipmi_si*"}, {"sys/bus/acpi/devices", "IPI0001:*"},
+	} {
+		entries, err := os.ReadDir(filepath.Join(root, probe.directory))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			probeErr = err
+		}
+		for _, entry := range entries {
+			if matches, _ := filepath.Match(probe.name, entry.Name()); !matches {
+				continue
+			}
+			if probe.directory == "sys/bus/acpi/devices" {
+				// Firmware may keep an IPMI namespace entry for an absent option.
+				// Linux exports its evaluated ACPI _STA as a decimal bitmask.
+				raw, err := os.ReadFile(filepath.Join(root, probe.directory, entry.Name(), "status"))
+				if err != nil {
+					probeErr = err
+					continue
+				}
+				flags, err := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 32)
+				if err != nil {
+					probeErr = err
+					continue
+				}
+				if flags&1 == 0 {
+					continue
+				}
+			}
+			return true, nil
+		}
+	}
+	return false, probeErr
 }
 
 type healthOutput struct {
@@ -101,10 +157,12 @@ func runHealthCommand(ctx context.Context, executable string, arguments ...strin
 	command.Stdout, command.Stderr = stdout, stderr
 	err := command.Run()
 	if err != nil {
-		// journalctl --grep returns 1 when there are no matching records.
-		var exit *exec.ExitError
-		if filepath.Base(executable) == "journalctl" && errors.As(err, &exit) && exit.ExitCode() == 1 && stdout.Len() == 0 && stderr.Len() == 0 {
-			return nil, nil
+		// Get SEL Entry completion code CB is a missing record. An ordinary
+		// timeout or other BMC failure is retryable and must keep its cursor.
+		for i, arg := range arguments {
+			if arg == "raw" && i+2 < len(arguments) && arguments[i+1] == "0x0a" && arguments[i+2] == "0x43" && strings.Contains(stderr.String(), "rsp=0xcb") {
+				return nil, errSELRecordGone
+			}
 		}
 		return stdout.Bytes(), errors.New("command failed, timed out, or exceeded the output limit; check host access and configuration")
 	}
@@ -139,40 +197,24 @@ func (collector *hostHealthCollector) collect(ctx context.Context) *xirangv1.Hos
 	journal := &xirangv1.HealthSource{Name: "journal", Status: "unavailable", WindowSeconds: 86400, Limit: 128, Message: "journalctl is unavailable; no system journal was read"}
 	if collector.journalDisabled {
 		journal.Status, journal.Message = "disabled", "System event collection is disabled by host policy"
-	} else if collector.journal != "" && collector.journalState != nil {
-		report.Events, journal = collector.collectJournalIncremental(ctx)
 	} else if collector.journal != "" {
-		journal.Status, journal.Message = "available", "Rolling 24-hour window; at most 64 priority 0–4 records and 64 correction/recovery matches per collection"
-		base := []string{"--system", "--no-pager", "--output=json", "--reverse", "--lines=64", "--since=-24h", "--output-fields=MESSAGE,PRIORITY,_SYSTEMD_UNIT,SYSLOG_IDENTIFIER,_TRANSPORT,_BOOT_ID"}
-		seen := map[string]bool{}
-		for _, filter := range []string{"--priority=0..4", "--grep=corrected|correctable|uncorrectable|recovered|recovery|repaired|repair completed"} {
-			data, err := collector.run(ctx, collector.journal, append(append([]string(nil), base...), filter)...)
-			if err != nil {
-				journal.Status, journal.Message = "partial", "A journal query failed; records may be missing. Check journal access and journalctl --grep support"
-				continue
-			}
-			events, partial := parseJournalEvents(data)
-			if partial || len(events) >= 64 {
-				journal.Status = "partial"
-			}
-			for _, event := range events {
-				if !seen[event.SourceRecordId] {
-					seen[event.SourceRecordId] = true
-					report.Events = append(report.Events, event)
-				}
-			}
+		if collector.journalState == nil {
+			collector.journalState = &journalCheckpoint{}
 		}
-		if journal.Status == "partial" && len(report.Events) == 0 && strings.Contains(journal.Message, "query failed") {
-			journal.Status = "unavailable"
-		}
+		report.Events, journal = collector.collectJournalIncremental(ctx)
 	}
 	report.Sources = append(report.Sources, journal)
 	if collector.ipmi == "" || collector.ipmiError != "" {
 		reason := collector.ipmiError
+		status := "unavailable"
 		if reason == "" {
-			reason = "No local IPMI device/tool detected and no IPMI tool configured"
+			if collector.ipmiAbsent {
+				status, reason = "not_applicable", "No local IPMI interface or configured BMC"
+			} else {
+				reason = "IPMI interface or tool unavailable"
+			}
 		}
-		report.Sources = append(report.Sources, &xirangv1.HealthSource{Name: "ipmi", Status: "unavailable", Message: reason})
+		report.Sources = append(report.Sources, &xirangv1.HealthSource{Name: "ipmi", Status: status, Message: reason})
 		return report
 	}
 	for _, source := range []string{"ipmi-sensors", "ipmi-sel", "ipmi-chassis"} {
@@ -234,14 +276,28 @@ func (collector *hostHealthCollector) collectSEL(ctx context.Context) ([]*xirang
 	// bounded cooldown. Continue reading the latest record on every report.
 	// The raw info text includes last-add/erase times, count and overflow state;
 	// missing or malformed metadata never suppresses a fresh attempt.
+	entries, countErr := strconv.ParseUint(fields["Entries"], 10, 16)
 	metadataKey := ""
-	if _, countErr := strconv.ParseUint(fields["Entries"], 10, 16); infoErr == nil && countErr == nil && fields["Last Add Time"] != "" && fields["Last Del Time"] != "" {
+	if infoErr == nil && countErr == nil && fields["Last Add Time"] != "" && fields["Last Del Time"] != "" {
 		digest := sha256.Sum256(info)
 		metadataKey = hex.EncodeToString(digest[:])
 	}
 	capacity := ""
 	if strings.EqualFold(fields["Overflow"], "true") || strings.HasPrefix(fields["Free Space"], "0 bytes") {
-		capacity = "; SEL is full or overflowed: events may be missing and new events may not be recorded; no log was cleared"
+		capacity = "SEL is full or overflowed; new events may be missing"
+	}
+	// Durable readers walk the BMC's actual next-record IDs. The latest event
+	// is still reported while earlier retained entries are being backfilled.
+	var incrementalErr error
+	if collector.selState != nil && infoErr == nil && countErr == nil {
+		events, source, err := collector.collectSELChain(ctx, int(entries), fields["Last Del Time"], run)
+		if err == nil {
+			if capacity != "" {
+				source.Status, source.Message = "partial", capacity+"; "+source.Message
+			}
+			return events, source
+		}
+		incrementalErr = err
 	}
 	// Even basic `list last` walks older records before producing any output.
 	// A full BMC log can exceed the deadline before the requested tail is reached.
@@ -272,7 +328,7 @@ func (collector *hostHealthCollector) collectSEL(ctx context.Context) ([]*xirang
 			status.Message = "SEL list and latest-record queries failed; check host access and BMC responsiveness"
 		}
 	}
-	if err != nil || partial || len(events) >= 128 || infoErr != nil || capacity != "" {
+	if err != nil || partial || infoErr != nil || countErr != nil || len(events) < min(int(entries), 128) || capacity != "" {
 		status.Status = "partial"
 	}
 	if err != nil && len(events) == 0 {
@@ -281,7 +337,19 @@ func (collector *hostHealthCollector) collectSEL(ctx context.Context) ([]*xirang
 	if infoErr != nil {
 		status.Message += "; SEL capacity could not be read"
 	}
-	status.Message += capacity
+	if countErr == nil && entries > 128 && status.Status == "available" {
+		status.Status, status.Message = "partial", "Only the latest 128 SEL entries were read; earlier retained entries remain outside this window"
+	}
+	if incrementalErr != nil {
+		status.Status = "partial"
+		status.Message = "Incremental SEL read failed; " + status.Message
+		if len(events) == 0 {
+			status.Status = "unavailable"
+		}
+	}
+	if capacity != "" {
+		status.Message = capacity + "; " + status.Message
+	}
 	return events, status
 }
 
@@ -361,47 +429,6 @@ func classifySystemEvent(message string, priority int) (string, string) {
 		return "error", "warning"
 	}
 	return "info", "info"
-}
-
-func parseJournalEvents(data []byte) ([]*xirangv1.SystemEvent, bool) {
-	events := []*xirangv1.SystemEvent{}
-	partial := false
-	scanner := bufio.NewScanner(bytes.NewReader(data))
-	scanner.Buffer(make([]byte, 4096), 128<<10)
-	for scanner.Scan() {
-		var fields map[string]json.RawMessage
-		if json.Unmarshal(scanner.Bytes(), &fields) != nil {
-			partial = true
-			continue
-		}
-		read := func(key string) string { var value string; _ = json.Unmarshal(fields[key], &value); return value }
-		message, cursor := healthText(read("MESSAGE"), 2048), read("__CURSOR")
-		if message == "" || cursor == "" || len(cursor) > 1024 {
-			partial = true
-			continue
-		}
-		priority, err := strconv.Atoi(read("PRIORITY"))
-		if err != nil {
-			priority = 6
-		}
-		kind, severity := classifySystemEvent(message, priority)
-		component := read("_SYSTEMD_UNIT")
-		if component == "" {
-			component = read("SYSLOG_IDENTIFIER")
-		}
-		if component == "" {
-			component = read("_TRANSPORT")
-		}
-		event := &xirangv1.SystemEvent{Source: "journal", SourceRecordId: cursor, Message: message, Kind: kind, Severity: severity, Component: healthText(component, 256)}
-		if micros, err := strconv.ParseInt(read("__REALTIME_TIMESTAMP"), 10, 64); err == nil && micros > 0 {
-			event.OccurredAt = timestamppb.New(time.UnixMicro(micros))
-		}
-		events = append(events, event)
-		if len(events) >= 64 {
-			break
-		}
-	}
-	return events, partial || scanner.Err() != nil
 }
 
 func parseIPMISensors(data []byte) ([]*xirangv1.HardwareSensor, bool) {

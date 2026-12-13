@@ -9,8 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,7 +23,9 @@ import (
 	"github.com/xirang-grid/xirang/internal/domain"
 	"github.com/xirang-grid/xirang/internal/flow"
 	"github.com/xirang-grid/xirang/internal/hosthealth"
+	"github.com/xirang-grid/xirang/internal/interactive"
 	"github.com/xirang-grid/xirang/internal/mountcontrol"
+	"github.com/xirang-grid/xirang/internal/nodepower"
 	"github.com/xirang-grid/xirang/internal/pki"
 	"github.com/xirang-grid/xirang/internal/telemetry"
 	"github.com/xirang-grid/xirang/internal/topology"
@@ -175,6 +180,11 @@ type TerminalReporter interface {
 	ReportTerminalEvent(context.Context, string, *xirangv1.TerminalEvent) error
 }
 
+type InteractiveReporter interface {
+	ReportInteractiveUsage(context.Context, string, *xirangv1.InteractiveUsage) (uint64, error)
+	ConfirmInteractiveCommand(context.Context, string, *xirangv1.ControlMessage, bool, string) error
+}
+
 type MountReporter interface {
 	ReportMountResult(context.Context, string, *xirangv1.SharedMountResult) error
 }
@@ -194,7 +204,12 @@ type HostHealthReporter interface {
 	ConfirmAction(context.Context, string, string, bool, string) error
 }
 
+type PowerConfirmer interface {
+	Confirm(context.Context, string, string, bool, string) error
+}
+
 type Server struct {
+	power      PowerConfirmer
 	hostHealth HostHealthReporter
 	xirangv1.UnimplementedAgentControlServer
 	nodes             NodeHeartbeater
@@ -206,13 +221,17 @@ type Server struct {
 	probeTargets      NetworkProbeTargetProvider
 	flows             FlowReporter
 	terminals         TerminalReporter
+	interactive       InteractiveReporter
 	mounts            MountReporter
 	builds            NativeBuildReporter
 	assignments       AssignmentReporter
+	probeRefreshMu    sync.Mutex
 	intervalMu        sync.RWMutex
 	telemetryInterval time.Duration
 	intervalPath      string
 }
+
+func (server *Server) SetPowerConfirmer(service PowerConfirmer) { server.power = service }
 
 func (server *Server) SetHostHealthReporter(reporter HostHealthReporter) {
 	server.hostHealth = reporter
@@ -224,6 +243,10 @@ func (server *Server) SetFlowReporter(reporter FlowReporter) {
 
 func (server *Server) SetTerminalReporter(reporter TerminalReporter) {
 	server.terminals = reporter
+}
+
+func (server *Server) SetInteractiveReporter(reporter InteractiveReporter) {
+	server.interactive = reporter
 }
 
 func (server *Server) SetMountReporter(reporter MountReporter) { server.mounts = reporter }
@@ -396,7 +419,7 @@ func (server *Server) Connect(stream grpc.BidiStreamingServer[xirangv1.AgentMess
 	if server.mounts == nil || !hasCapability(negotiated, mountcontrol.Capability) {
 		filtered := negotiated[:0]
 		for _, capability := range negotiated {
-			if capability != mountcontrol.Capability && capability != mountcontrol.QuotaCapability && capability != mountcontrol.PathCapability {
+			if capability != mountcontrol.Capability && capability != mountcontrol.QuotaCapability && capability != mountcontrol.ScopedQuotaCapability && capability != mountcontrol.PathCapability && capability != mountcontrol.OwnerExportCapability && capability != mountcontrol.BuildExportCapability {
 				filtered = append(filtered, capability)
 			}
 		}
@@ -411,10 +434,13 @@ func (server *Server) Connect(stream grpc.BidiStreamingServer[xirangv1.AgentMess
 		}
 		negotiated = filtered
 	}
+	if server.power == nil {
+		negotiated = slices.DeleteFunc(negotiated, func(cap string) bool { return cap == nodepower.Capability })
+	}
 	if server.hostHealth == nil {
 		filtered := negotiated[:0]
 		for _, capability := range negotiated {
-			if capability != hosthealth.Capability && capability != hosthealth.IdentifyCapability && capability != hosthealth.OutboxCapability {
+			if capability != hosthealth.Capability && capability != hosthealth.OptionalSourceCapability && capability != hosthealth.IdentifyCapability && capability != hosthealth.OutboxCapability {
 				filtered = append(filtered, capability)
 			}
 		}
@@ -459,7 +485,13 @@ func (server *Server) Connect(stream grpc.BidiStreamingServer[xirangv1.AgentMess
 	if !authorized() {
 		return status.Error(codes.Unauthenticated, "node certificate is no longer active")
 	}
-	session := server.hub.attachAuthorized(nodeID, authorized)
+	var addr netip.Addr
+	if peerInfo, ok := peer.FromContext(stream.Context()); ok {
+		if endpoint, ok := peerInfo.Addr.(*net.TCPAddr); ok {
+			addr = endpoint.AddrPort().Addr().Unmap()
+		}
+	}
+	session := server.hub.attachPeer(nodeID, authorized, addr, certificate.SerialNumber.Text(16))
 	defer func() {
 		if session.Detach() && server.builds != nil {
 			server.builds.RemoveWorker(nodeID)
@@ -525,8 +557,32 @@ func (server *Server) Connect(stream grpc.BidiStreamingServer[xirangv1.AgentMess
 				_, _ = session.Acknowledge(command.MessageId)
 				continue
 			}
+			if (command.GetStartInteractive() != nil || command.GetStopInteractive() != nil || command.GetGrantInteractive() != nil || command.GetResizeInteractive() != nil) && !hasCapability(negotiated, domain.InteractiveCapability) {
+				_, _ = session.Acknowledge(command.MessageId)
+				if server.interactive != nil {
+					_ = server.interactive.ConfirmInteractiveCommand(stream.Context(), nodeID, command, false, "node has no managed interactive capability")
+				}
+				continue
+			}
+			if command.GetResizeInteractive() != nil && !hasCapability(negotiated, domain.InteractiveResourcesCapability) {
+				_, _ = session.Acknowledge(command.MessageId)
+				continue
+			}
 			if command.GetRunNativeBuild() != nil && !hasCapability(negotiated, remoteNativeBuildCapability) {
 				_, _ = session.Acknowledge(command.MessageId)
+				continue
+			}
+			if command.GetNodePower() != nil && (!hasCapability(negotiated, nodepower.Capability) || !nodepower.ValidCommand(nodeID, command, time.Now())) {
+				session.Acknowledge(command.MessageId)
+				if server.power != nil {
+					reason := "expired"
+					if !hasCapability(negotiated, nodepower.Capability) {
+						reason = "unsupported"
+					}
+					if err := server.power.Confirm(stream.Context(), nodeID, command.MessageId, false, reason); err != nil {
+						return status.Error(codes.Unavailable, "persist power rejection")
+					}
+				}
 				continue
 			}
 			if command.GetSetBmcIdentify() != nil && !hasCapability(negotiated, hosthealth.IdentifyCapability) {
@@ -535,9 +591,12 @@ func (server *Server) Connect(stream grpc.BidiStreamingServer[xirangv1.AgentMess
 			}
 			if operation := command.GetSharedMountOperation(); operation != nil {
 				_, invalid := mountcontrol.Arguments(operation, time.Now())
-				quotaUnsupported := operation.Action == xirangv1.SharedMountOperation_ACTION_QUOTA_SET && !hasCapability(negotiated, mountcontrol.QuotaCapability)
+				quotaUnsupported := operation.Action == xirangv1.SharedMountOperation_ACTION_QUOTA_SET &&
+					!hasCapability(negotiated, mountcontrol.QuotaOperationCapability(operation))
+				ownerUnsupported := operation.Action == xirangv1.SharedMountOperation_ACTION_OWNER_EXPORT_CLIENTS && !hasCapability(negotiated, mountcontrol.OwnerExportCapability)
+				buildUnsupported := operation.Action == xirangv1.SharedMountOperation_ACTION_BUILD_EXPORT_CLIENTS && !hasCapability(negotiated, mountcontrol.BuildExportCapability)
 				pathUnsupported := operation.Action == xirangv1.SharedMountOperation_ACTION_REPATH && !hasCapability(negotiated, mountcontrol.PathCapability)
-				if invalid != nil || operation.OperationId != command.MessageId || !hasCapability(negotiated, mountcontrol.Capability) || quotaUnsupported || pathUnsupported {
+				if invalid != nil || operation.OperationId != command.MessageId || !hasCapability(negotiated, mountcontrol.Capability) || quotaUnsupported || pathUnsupported || ownerUnsupported || buildUnsupported {
 					session.Acknowledge(command.MessageId)
 					if server.mounts != nil {
 						_ = server.mounts.ReportMountResult(stream.Context(), nodeID, &xirangv1.SharedMountResult{OperationId: command.MessageId, Message: "mount command expired, invalid, or capability unavailable"})
@@ -590,7 +649,16 @@ func (server *Server) Connect(stream grpc.BidiStreamingServer[xirangv1.AgentMess
 					return status.Error(codes.InvalidArgument, "heartbeat contains an invalid node mode")
 				}
 				var err error
-				if modeHeartbeater, ok := server.nodes.(NodeModeHeartbeater); ok {
+				reporter, reportsPlacement := server.nodes.(interface {
+					HeartbeatWithPlacement(context.Context, string, string, domain.NodeStatus, *domain.CPUPlacement) (domain.Node, error)
+				})
+				if raw := heartbeat.CpuPlacement; raw != nil && reportsPlacement && hasCapability(negotiated, domain.CPUPlacementCapability) {
+					placement, valid := cpuPlacementFromHeartbeat(raw, message.SentAt.AsTime(), time.Now())
+					if !valid {
+						return status.Error(codes.InvalidArgument, "invalid CPU placement observation")
+					}
+					_, err = reporter.HeartbeatWithPlacement(stream.Context(), nodeID, certificate.SerialNumber.Text(16), reportedMode, placement)
+				} else if modeHeartbeater, ok := server.nodes.(NodeModeHeartbeater); ok {
 					_, err = modeHeartbeater.HeartbeatWithMode(stream.Context(), nodeID, certificate.SerialNumber.Text(16), reportedMode)
 				} else {
 					_, err = server.nodes.Heartbeat(stream.Context(), nodeID, certificate.SerialNumber.Text(16))
@@ -733,6 +801,57 @@ func (server *Server) Connect(stream grpc.BidiStreamingServer[xirangv1.AgentMess
 				}
 				continue
 			}
+			if workspace := message.GetWorkspaceUsage(); workspace != nil {
+				if !hasCapability(negotiated, domain.InteractiveResourcesCapability) {
+					return status.Error(codes.InvalidArgument, "workspace accounting was not negotiated")
+				}
+				reporter, ok := server.interactive.(interface {
+					ReportWorkspaceUsage(context.Context, string, *xirangv1.WorkspaceUsage) (uint64, error)
+				})
+				if !ok {
+					return status.Error(codes.Unavailable, "workspace accounting unavailable")
+				}
+				sequence, err := reporter.ReportWorkspaceUsage(stream.Context(), nodeID, workspace)
+				if err != nil {
+					return status.Error(codes.Unavailable, "commit workspace accounting")
+				}
+				if err := stream.Send(&xirangv1.ControlMessage{MessageId: "workspace_committed_" + workspace.Usage.AllocationId, SentAt: timestamppb.Now(), Payload: &xirangv1.ControlMessage_WorkspaceUsageCommitted{WorkspaceUsageCommitted: &xirangv1.InteractiveUsageCommitted{AllocationId: workspace.Usage.AllocationId, Sequence: sequence}}}); err != nil {
+					return err
+				}
+				continue
+			}
+			if resources := message.GetInteractiveResources(); resources != nil {
+				if !hasCapability(negotiated, domain.InteractiveResourcesCapability) {
+					return status.Error(codes.InvalidArgument, "interactive resources not negotiated")
+				}
+				inventory, err := interactive.InventoryFromProto(resources)
+				if err != nil {
+					return status.Error(codes.InvalidArgument, "invalid interactive inventory")
+				}
+				reporter, ok := server.nodes.(interface {
+					ReportInteractiveResources(context.Context, string, domain.InteractiveInventory) (domain.Node, error)
+				})
+				if !ok {
+					return status.Error(codes.Unavailable, "interactive inventory repository unavailable")
+				}
+				if _, err := reporter.ReportInteractiveResources(stream.Context(), nodeID, inventory); err != nil {
+					return status.Error(codes.Unavailable, "commit interactive inventory")
+				}
+				continue
+			}
+			if usage := message.GetInteractiveUsage(); usage != nil {
+				if !hasCapability(negotiated, domain.InteractiveCapability) || server.interactive == nil {
+					return status.Error(codes.InvalidArgument, "managed interactive usage was not negotiated")
+				}
+				sequence, err := server.interactive.ReportInteractiveUsage(stream.Context(), nodeID, usage)
+				if err != nil {
+					return status.Error(codes.Unavailable, "commit managed interactive usage")
+				}
+				if err := stream.Send(&xirangv1.ControlMessage{MessageId: "interactive_committed_" + usage.AllocationId, SentAt: timestamppb.Now(), Payload: &xirangv1.ControlMessage_InteractiveUsageCommitted{InteractiveUsageCommitted: &xirangv1.InteractiveUsageCommitted{AllocationId: usage.AllocationId, Sequence: sequence}}}); err != nil {
+					return err
+				}
+				continue
+			}
 			if event := message.GetTerminalEvent(); event != nil {
 				if !hasCapability(negotiated, agentPTYCapability) {
 					return status.Error(codes.InvalidArgument, "Agent PTY events were not negotiated")
@@ -774,6 +893,15 @@ func (server *Server) Connect(stream grpc.BidiStreamingServer[xirangv1.AgentMess
 				if !ok {
 					continue
 				}
+				if command.GetStartInteractive() != nil || command.GetStopInteractive() != nil || command.GetGrantInteractive() != nil || command.GetResizeInteractive() != nil {
+					if server.interactive == nil {
+						return status.Error(codes.Unavailable, "managed interactive controller unavailable")
+					}
+					if err := server.interactive.ConfirmInteractiveCommand(stream.Context(), nodeID, command, acknowledgement.Accepted, acknowledgement.Reason); err != nil {
+						return status.Error(codes.Unavailable, "persist interactive acknowledgement")
+					}
+					continue
+				}
 				if command.GetSharedMountOperation() != nil {
 					if !acknowledgement.Accepted && server.mounts != nil {
 						reason := acknowledgement.Reason
@@ -783,6 +911,10 @@ func (server *Server) Connect(stream grpc.BidiStreamingServer[xirangv1.AgentMess
 						if err := server.mounts.ReportMountResult(stream.Context(), nodeID, &xirangv1.SharedMountResult{OperationId: command.MessageId, Message: reason}); err != nil {
 							return status.Error(codes.InvalidArgument, "invalid shared mount rejection")
 						}
+					}
+				} else if command.GetNodePower() != nil {
+					if server.power == nil || server.power.Confirm(stream.Context(), nodeID, command.MessageId, acknowledgement.Accepted, acknowledgement.Reason) != nil {
+						return status.Error(codes.Unavailable, "persist node power acknowledgement")
 					}
 				} else if command.GetSetBmcIdentify() != nil {
 					if server.hostHealth == nil {
@@ -949,9 +1081,31 @@ func (server *Server) refreshNetworkProbeTargets(ctx context.Context) {
 	if server.probeTargets == nil {
 		return
 	}
-	for _, nodeID := range server.hub.ActiveNodeIDs() {
-		targets, err := server.probeTargets.NetworkProbeTargets(ctx, nodeID)
+	server.probeRefreshMu.Lock()
+	defer server.probeRefreshMu.Unlock()
+	recipients := server.hub.ActiveNodeIDs()
+	if len(recipients) == 0 {
+		return
+	}
+	var batch map[string][]*xirangv1.NetworkProbeTarget
+	if provider, ok := server.probeTargets.(interface {
+		NetworkProbeTargetsBatch(context.Context, []string) (map[string][]*xirangv1.NetworkProbeTarget, error)
+	}); ok {
+		var err error
+		batch, err = provider.NetworkProbeTargetsBatch(ctx, recipients)
 		if err != nil {
+			return
+		}
+	}
+	for _, nodeID := range recipients {
+		targets, ok := batch[nodeID]
+		if batch == nil {
+			var err error
+			targets, err = server.probeTargets.NetworkProbeTargets(ctx, nodeID)
+			if err != nil {
+				continue
+			}
+		} else if !ok {
 			continue
 		}
 		_ = server.hub.Enqueue(nodeID, &xirangv1.ControlMessage{
@@ -1006,15 +1160,25 @@ func negotiateCapabilities(offered []string) []string {
 	negotiated := make([]string, 0, 9)
 	for _, capability := range offered {
 		switch capability {
-		case mountcontrol.Capability, mountcontrol.QuotaCapability, mountcontrol.PathCapability, hosthealth.Capability, hosthealth.IdentifyCapability, hosthealth.OutboxCapability, heartbeatCapability, nodeModeCapability, nativeExecutorCapability, cgroupExecutorCapability, certificateRotationCapability,
+		case domain.MaintenanceDrainCapability, domain.CPUPlacementCapability, nodepower.Capability, mountcontrol.Capability, mountcontrol.QuotaCapability, mountcontrol.ScopedQuotaCapability, mountcontrol.PathCapability, mountcontrol.OwnerExportCapability, mountcontrol.BuildExportCapability, hosthealth.Capability, hosthealth.OptionalSourceCapability, hosthealth.IdentifyCapability, hosthealth.OutboxCapability, heartbeatCapability, nodeModeCapability, nativeExecutorCapability, cgroupExecutorCapability, certificateRotationCapability,
 			inventorySnapshotCapability, resourceObservationCapability, interfaceHealthCapability, topologyObservationCapability,
 			flowObservationCapability, assignmentLogCapability, deviceInventoryCapability, telemetryIntervalCapability,
 			networkPathProbeCapability, gangAssignmentCapability, mpiLaunchCapability, agentPTYCapability, remoteNativeBuildCapability,
-			managementPanelCapability:
+			managementPanelCapability, domain.InteractiveCapability, domain.InteractiveResourcesCapability, domain.InteractiveFilesCapability, domain.InteractiveMultiCapability, domain.InteractiveSettlementCapability:
 			negotiated = append(negotiated, capability)
-		case deviceExecutorCapability, cpusetExecutorCapability:
+		case mpiLaunchCapability + "/openmpi", mpiLaunchCapability + "/mpich", mpiLaunchCapability + "/intelmpi",
+			"mpi-orte-v1/openmpi", "mpi-orte-v1/mpich":
+			if slices.Contains(offered, mpiLaunchCapability) && slices.Contains(offered, gangAssignmentCapability) {
+				negotiated = append(negotiated, capability)
+			}
+		case deviceExecutorCapability, cpusetExecutorCapability, domain.BatchGPUPoolCapability:
 			negotiated = append(negotiated, capability)
 		default:
+			if commit, ok := strings.CutPrefix(capability, "native-build-v1/"); ok && len(commit) == 40 {
+				if _, err := hex.DecodeString(commit); err == nil {
+					negotiated = append(negotiated, capability)
+				}
+			}
 			if strings.HasPrefix(capability, deviceExecutorCapability+"/") && len(capability) <= 256 {
 				negotiated = append(negotiated, capability)
 			}

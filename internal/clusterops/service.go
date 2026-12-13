@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"net"
 	"os"
@@ -15,16 +16,19 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xirang-grid/xirang/internal/domain"
 	"github.com/xirang-grid/xirang/internal/mountcontrol"
 	"github.com/xirang-grid/xirang/internal/networkhealth"
+	"github.com/xirang-grid/xirang/internal/ownerstorage"
 )
 
 var ErrInvalid = errors.New("invalid shared-space request")
 var ErrForbidden = errors.New("shared-space operation forbidden")
 var ErrNotFound = errors.New("shared-space entry not found")
+var ErrSourceFileAccessUnavailable = errors.New("shared storage source file access unavailable")
 
 type Repository interface {
 	PutSharedSpace(context.Context, domain.SharedSpace) error
@@ -43,30 +47,46 @@ type Runner interface {
 }
 
 type Service struct {
-	repository        Repository
-	nodes             Nodes
-	runner            Runner
-	now               func() time.Time
-	mu                sync.Mutex
-	capacityMu        sync.Mutex
-	capacityCache     map[string]capacityObservation
-	defaultSourcePath string
-	defaultMountPath  string
-	storageQuotaFor   func(context.Context, domain.Principal) (int64, error)
-	paths             *networkhealth.Resolver
+	repository            Repository
+	nodes                 Nodes
+	runner                Runner
+	now                   func() time.Time
+	mu                    sync.RWMutex
+	volumes               fileLocks
+	legacyFiles           fileLocks
+	legacyWriters         fileLocks
+	personalUsage         atomic.Pointer[map[string]domain.PersonalSharedUsage]
+	ownerDirectoryUsage   atomic.Pointer[map[string]ownerDirectoryObservation]
+	capacityMu            sync.Mutex
+	capacityCache         map[string]capacityObservation
+	capacityProbes        map[string]*capacityProbe
+	capacityRefresh       chan struct{}
+	defaultSourcePath     string
+	defaultMountPath      string
+	storageQuotaFor       func(context.Context, domain.Principal) (int64, error)
+	paths                 *networkhealth.Resolver
+	verifyClient          clientAddressVerifier
+	verifyLocalBuildMount func(string, string, string) bool
+	ownerExports          map[string]exportObservation
+	startedAt             time.Time
 }
 
 func (service *Service) EnableNetworkPaths(paths *networkhealth.Resolver) { service.paths = paths }
 
 type capacityObservation struct {
-	usedBytes           uint64
-	availableBytes      uint64
-	totalBytes          uint64
-	observedAt          time.Time
-	quotaStatus         string
-	quotaEnforcedBytes  uint64
-	quotaAllocatedBytes uint64
-	quotaError          string
+	source                 capacitySource
+	usedBytes              uint64
+	directoryUsageMeasured bool
+	backingFilesystem      *domain.SharedBackingFilesystem
+	availableBytes         uint64
+	totalBytes             uint64
+	observedAt             time.Time
+	quotaStatus            string
+	quotaEnforcedBytes     uint64
+	quotaAllocatedBytes    uint64
+	quotaSharedWith        string
+	quotaError             string
+	failure                string
 }
 
 const capacityCacheTTL = 30 * time.Second
@@ -74,15 +94,20 @@ const capacityCacheTTL = 30 * time.Second
 func New(repository Repository, nodes Nodes, runner Runner) *Service {
 	return &Service{
 		repository: repository, nodes: nodes, runner: runner, now: time.Now,
-		capacityCache: map[string]capacityObservation{},
+		capacityCache: map[string]capacityObservation{}, capacityProbes: map[string]*capacityProbe{},
+		capacityRefresh: make(chan struct{}, 1), ownerExports: map[string]exportObservation{}, startedAt: time.Now(),
 	}
 }
 
-func (service *Service) EnableDefault(sourcePath, mountPath string) {
+func (service *Service) EnableDefault(sourcePath, mountPath string) error {
+	if !safePath(sourcePath) || filepath.Clean(sourcePath) != sourcePath || !safePath(mountPath) || filepath.Clean(mountPath) != mountPath {
+		return ErrInvalid
+	}
 	service.mu.Lock()
 	defer service.mu.Unlock()
 	service.defaultSourcePath = filepath.Clean(sourcePath)
-	service.defaultMountPath = filepath.Clean(mountPath)
+	service.defaultMountPath = mountPath
+	return nil
 }
 
 func (service *Service) EnableStorageQuotas(resolver func(context.Context, domain.Principal) (int64, error)) {
@@ -103,6 +128,9 @@ func (service *Service) ResolveSharedPath(ctx context.Context, spaceID, relative
 	}
 	if (space.Status != "active" && space.Status != "degraded") || !safePath(space.MountPath) {
 		return "", fmt.Errorf("%w: shared space is not active", ErrInvalid)
+	}
+	if usesFileWorker(space) {
+		return "", fmt.Errorf("%w: managed user and Build paths require the authenticated file worker", ErrInvalid)
 	}
 	base := filepath.Clean(space.MountPath)
 	resolved := filepath.Join(base, filepath.FromSlash(relative))
@@ -136,15 +164,41 @@ func (service *Service) ResolveSharedPath(ctx context.Context, spaceID, relative
 // AuthorizeSharedPath applies the embedded file manager's ownership rules
 // before another subsystem reads from or publishes into a shared space.
 func (service *Service) AuthorizeSharedPath(ctx context.Context, spaceID, relative string, principal domain.Principal, write bool) error {
-	service.mu.Lock()
-	defer service.mu.Unlock()
+	if relative == "" || relative != strings.TrimSpace(relative) || filepath.Clean(relative) != relative {
+		return ErrInvalid
+	}
+	service.mu.RLock()
+	defer service.mu.RUnlock()
 	space, err := service.repository.GetSharedSpace(ctx, spaceID)
 	if err != nil {
 		return err
 	}
-	clean, err := cleanRelativePath(relative)
-	if err != nil || clean == "" {
-		return ErrInvalid
+	clean, err := sharedRelativePath(space, relative)
+	if err != nil {
+		return err
+	}
+	if usesFileWorker(space) {
+		if space.ID == domain.BuildSpaceID && (space.Purpose != domain.SharedSpacePurposeBuild || write && principal.Role != "admin") {
+			return ErrForbidden
+		}
+		if err := service.verifyBuildPrincipal(ctx, principal, true); err != nil {
+			return err
+		}
+		var plan []string
+		action := "file-archive"
+		if write {
+			action = "file-write"
+		}
+		_, err := service.ownerFile(ctx, space, domain.Node{}, principal, action, clean, "", nil, nil, &plan, nil)
+		return err
+	}
+	if _, ok := service.repository.(ownerDirectoryUsers); ok && principal.UserID != "" {
+		if err := service.verifyBuildPrincipal(ctx, principal, false); err != nil {
+			return err
+		}
+	}
+	if clean == "" || principal.UserID == "" && principal.Role != "admin" {
+		return ErrForbidden
 	}
 	allowed := service.canManageFile(space, clean, principal)
 	if write {
@@ -163,88 +217,148 @@ func safeRelativeSharedPath(value string) bool {
 }
 
 func (service *Service) List(ctx context.Context) ([]domain.SharedSpace, error) {
-	spaces, err := service.repository.ListSharedSpaces(ctx)
-	if err != nil {
-		return nil, err
-	}
-	for index := range spaces {
-		spaces[index].FileOwners = nil
-		spaces[index].QuotaStatus = "unknown"
-		// Retirement keeps an identity for audit, but not an operational mount
-		// target. Also hide old persisted results before the next reconcile.
-		service.pruneRetiredTargets(ctx, &spaces[index])
-		if observation, ok := service.cachedCapacity(spaces[index].ID); ok {
-			applyCapacity(&spaces[index], observation)
-			continue
-		}
-		source, sourceErr := service.nodes.GetNode(ctx, spaces[index].SourceNodeID)
-		if sourceErr != nil {
-			spaces[index].CapacityError = "source node unavailable"
-			continue
-		}
-		if nodeUnavailable(source) {
-			spaces[index].CapacityError = "source node has been removed or rejected"
-			continue
-		}
-		statsCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		output, statsErr := service.runner.Run(statsCtx, source, "stats", spaces[index].ID, spaces[index].SourcePath)
-		cancel()
-		if statsErr != nil {
-			spaces[index].CapacityError = statsErr.Error()
-			continue
-		}
-		observation, err := decodeSharedCapacity(output, service.now().UTC())
-		if err != nil {
-			spaces[index].CapacityError = "invalid capacity response"
-			continue
-		}
-		service.storeCapacity(spaces[index].ID, observation)
-		applyCapacity(&spaces[index], observation)
-	}
-	return spaces, nil
+	spaces, _, err := service.listSharedSpaces(ctx, false)
+	return spaces, err
 }
 
-func (service *Service) cachedCapacity(spaceID string) (capacityObservation, bool) {
+// ListCached returns the volume inventory without waiting for source-node I/O.
+// Pending IDs identify missing or aging observations queued for refresh.
+func (service *Service) ListCached(ctx context.Context) ([]domain.SharedSpace, []string, error) {
+	spaces, pending, err := service.listSharedSpaces(ctx, true)
+	if len(pending) > 0 {
+		select {
+		case service.capacityRefresh <- struct{}{}:
+		default:
+		}
+	}
+	return spaces, pending, err
+}
+
+func (service *Service) listSharedSpaces(ctx context.Context, cachedOnly bool) ([]domain.SharedSpace, []string, error) {
+	spaces, err := service.repository.ListSharedSpaces(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	primaryID := domain.PrimarySharedSpaceID(spaces)
+	var pending []string
+	for index := range spaces {
+		space := &spaces[index]
+		space.Primary = space.ID == primaryID
+		space.FileOwners = nil
+		space.CapacityObservedAt, space.DirectoryUsageObservedAt, space.BackingFilesystem = nil, nil, nil
+		space.UsedBytes, space.AvailableBytes, space.TotalBytes = 0, 0, 0
+		space.CapacityError, space.QuotaStatus, space.QuotaError, space.QuotaSharedWith = "", "unknown", "", ""
+		space.QuotaEnforcedBytes, space.QuotaAllocatedBytes = 0, 0
+		// Retirement keeps an identity for audit, but not an operational mount
+		// target. Also hide old persisted results before the next reconcile.
+		service.pruneRetiredTargets(ctx, space)
+		var observation capacityObservation
+		if cachedOnly {
+			cached, found := service.lastCapacity(space.ID)
+			observation = cached
+			matchesSource := found && observation.source == sourceForCapacity(*space)
+			age := service.now().Sub(observation.observedAt)
+			if !matchesSource || age >= capacityCacheTTL {
+				pending = append(pending, space.ID)
+				if !matchesSource || age >= 2*capacityCacheTTL {
+					continue
+				}
+			}
+		} else {
+			observation = service.refreshCapacity(ctx, *space, false)
+		}
+		if observation.failure != "" {
+			space.CapacityError = observation.failure
+		} else {
+			applyCapacity(space, observation)
+		}
+	}
+	if observations := service.ownerDirectoryUsage.Load(); observations != nil {
+		for index := range spaces {
+			space := &spaces[index]
+			obs, ok := (*observations)[space.ID]
+			if ok && space.OwnerGeneration == obs.generation && service.now().Sub(obs.at) < ownerDirectoryUsageMaxAge {
+				space.UsedBytes, space.DirectoryUsageObservedAt = obs.bytes, &obs.at
+			}
+		}
+	}
+	return spaces, pending, nil
+}
+
+func (service *Service) lastCapacity(spaceID string) (capacityObservation, bool) {
 	service.capacityMu.Lock()
 	defer service.capacityMu.Unlock()
 	observation, ok := service.capacityCache[spaceID]
-	if !ok || service.now().Sub(observation.observedAt) >= capacityCacheTTL {
-		if ok {
-			delete(service.capacityCache, spaceID)
-		}
-		return capacityObservation{}, false
-	}
-	return observation, true
+	return observation, ok
 }
 
-func (service *Service) storeCapacity(spaceID string, observation capacityObservation) {
+func (service *Service) storeCapacity(space domain.SharedSpace, observation capacityObservation) {
 	service.capacityMu.Lock()
 	defer service.capacityMu.Unlock()
-	service.capacityCache[spaceID] = observation
+	delete(service.capacityProbes, space.ID)
+	observation.source = sourceForCapacity(space)
+	service.capacityCache[space.ID] = observation
 }
 
 func (service *Service) invalidateCapacity(spaceID string) {
 	service.capacityMu.Lock()
 	defer service.capacityMu.Unlock()
 	delete(service.capacityCache, spaceID)
+	delete(service.capacityProbes, spaceID)
+	if build, ok := service.capacityCache[domain.BuildSpaceID]; ok && build.quotaSharedWith == spaceID {
+		delete(service.capacityCache, domain.BuildSpaceID)
+	}
+	if build := service.capacityProbes[domain.BuildSpaceID]; build != nil && build.source.buildParentID == spaceID {
+		delete(service.capacityProbes, domain.BuildSpaceID)
+	}
 }
 
 func applyCapacity(space *domain.SharedSpace, observation capacityObservation) {
 	observedAt := observation.observedAt
 	space.UsedBytes, space.AvailableBytes, space.TotalBytes =
 		observation.usedBytes, observation.availableBytes, observation.totalBytes
+	if observation.directoryUsageMeasured {
+		space.DirectoryUsageObservedAt = &observedAt
+	}
+	space.BackingFilesystem = observation.backingFilesystem
 	space.CapacityObservedAt = &observedAt
+	space.CapacityError = ""
+	if observation.quotaStatus == "shared" && (space.ID != domain.BuildSpaceID || space.Purpose != domain.SharedSpacePurposeBuild ||
+		space.BuildParentID == "" || space.BuildParentID != observation.quotaSharedWith) {
+		observation.quotaStatus, observation.quotaError = "unknown", "Shared quota project does not match the registered Build parent"
+		observation.quotaSharedWith, observation.quotaEnforcedBytes, observation.quotaAllocatedBytes = "", 0, 0
+	}
+	space.QuotaSharedWith = observation.quotaSharedWith
 	space.QuotaStatus, space.QuotaEnforcedBytes, space.QuotaAllocatedBytes, space.QuotaError =
 		observation.quotaStatus, observation.quotaEnforcedBytes, observation.quotaAllocatedBytes, observation.quotaError
 }
 
 func (service *Service) Apply(ctx context.Context, requested domain.SharedSpace) (domain.SharedSpace, error) {
+	release := service.volumes.acquire(requested.ID, true)
+	defer release()
 	service.mu.Lock()
 	defer service.mu.Unlock()
 	return service.applyLocked(ctx, requested)
 }
 
+func (service *Service) AttachOwnerVolume(ctx context.Context, id, generation string) (domain.SharedSpace, error) {
+	if !ownerstorage.ValidGeneration(generation) {
+		return domain.SharedSpace{}, ErrInvalid
+	}
+	release := service.volumes.acquire(id, true)
+	defer release()
+	service.mu.Lock()
+	defer service.mu.Unlock()
+	space, err := service.repository.GetSharedSpace(ctx, id)
+	if err != nil {
+		return domain.SharedSpace{}, err
+	}
+	space.OwnerGeneration = generation
+	return service.applyLocked(ctx, space)
+}
+
 func (service *Service) applyLocked(ctx context.Context, requested domain.SharedSpace) (domain.SharedSpace, error) {
+	requested.Primary = false // The controller assigns the primary role.
 	requested.Name = strings.TrimSpace(requested.Name)
 	requested.SourcePath = filepath.Clean(requested.SourcePath)
 	requested.MountPath = filepath.Clean(requested.MountPath)
@@ -280,10 +394,33 @@ func (service *Service) applyLocked(ctx context.Context, requested domain.Shared
 	if len(targets) == 0 && requested.Target != domain.SharedSpaceGroup {
 		return domain.SharedSpace{}, fmt.Errorf("%w: target selection is empty", ErrInvalid)
 	}
+	if requested.OwnerGeneration != "" && !ownerstorage.ValidGeneration(requested.OwnerGeneration) {
+		return domain.SharedSpace{}, ErrInvalid
+	}
+	attachingOwnerVolume := false
 	if requested.ID == "" {
+		if requested.Purpose != "" || requested.BuildParentID != "" || strings.EqualFold(requested.Name, "Build") || !domain.ValidHomeShareName(requested.Name) {
+			return domain.SharedSpace{}, fmt.Errorf("%w: share name must be a visible home directory name", ErrInvalid)
+		}
+		spaces, err := service.repository.ListSharedSpaces(ctx)
+		if err != nil {
+			return domain.SharedSpace{}, err
+		}
+		for _, space := range spaces {
+			if space.Purpose == domain.SharedSpacePurposeBuild && conflictsWithBuild(requested, space) {
+				return domain.SharedSpace{}, fmt.Errorf("%w: path overlaps the managed Build volume", ErrInvalid)
+			}
+			if space.Name == requested.Name {
+				return domain.SharedSpace{}, fmt.Errorf("%w: shared space name already exists", ErrInvalid)
+			}
+		}
+		if requested.OwnerGeneration != "" {
+			return domain.SharedSpace{}, fmt.Errorf("%w: register the shared space before attaching its owner volume", ErrInvalid)
+		}
 		if requested.QuotaBytes != 0 {
 			return domain.SharedSpace{}, fmt.Errorf("%w: create the shared space before setting its capacity limit", ErrInvalid)
 		}
+		requested.Primary = len(spaces) == 0
 		requested.ID = "share_" + randomID()
 		requested.CreatedAt = service.now().UTC()
 		requested.FileOwners = map[string]domain.SharedFileOwner{}
@@ -292,13 +429,34 @@ func (service *Service) applyLocked(ctx context.Context, requested domain.Shared
 		if getErr != nil {
 			return domain.SharedSpace{}, getErr
 		}
+		if current.Purpose == domain.SharedSpacePurposeBuild || requested.Purpose != current.Purpose || requested.BuildParentID != current.BuildParentID {
+			return domain.SharedSpace{}, fmt.Errorf("%w: the Build volume is managed with its personal share", ErrInvalid)
+		}
 		if current.Name != requested.Name || current.SourceNodeID != requested.SourceNodeID ||
 			current.SourcePath != requested.SourcePath || current.MountPath != requested.MountPath {
 			return domain.SharedSpace{}, fmt.Errorf("%w: name, source, and mount paths are immutable", ErrInvalid)
 		}
-		if current.ID == "share_default" && requested.Target != domain.SharedSpaceAll {
+		if current.ID == domain.DefaultSpaceID && requested.Target != domain.SharedSpaceAll {
 			return domain.SharedSpace{}, fmt.Errorf("%w: the default shared space always targets all nodes", ErrInvalid)
 		}
+		if requested.OwnerGeneration == "" {
+			requested.OwnerGeneration = current.OwnerGeneration
+		}
+		if requested.OwnerGeneration != current.OwnerGeneration {
+			if current.OwnerGeneration != "" {
+				return domain.SharedSpace{}, fmt.Errorf("%w: owner volume already attached", ErrInvalid)
+			}
+			// The owner root and its quota must exist before the controller can
+			// authorize clients and publish their separate UID-preserving mounts.
+			if _, err := service.runner.Run(ctx, source, "stats", current.ID, current.SourcePath, "owner-attach", requested.OwnerGeneration, ownerstorage.LegacyOwnersDigest(current.FileOwners)); err != nil {
+				if errors.Is(err, ErrSourceFileAccessUnavailable) {
+					return domain.SharedSpace{}, err
+				}
+				return domain.SharedSpace{}, fmt.Errorf("%w: verify prepared owner volume: %s", ErrInvalid, err)
+			}
+			attachingOwnerVolume = true
+		}
+		requested.Primary = current.Primary
 		requested.CreatedAt = current.CreatedAt
 		requested.Results = current.Results
 		requested.Status = current.Status
@@ -306,15 +464,29 @@ func (service *Service) applyLocked(ctx context.Context, requested domain.Shared
 		requested.QuotaBytes = current.QuotaBytes
 	}
 	// Capacity and enforcement are observations, never client-authored state.
-	requested.QuotaStatus, requested.QuotaError = "", ""
+	requested.CapacityError, requested.CapacityObservedAt = "", nil
+	requested.UsedBytes, requested.AvailableBytes, requested.TotalBytes = 0, 0, 0
+	requested.DirectoryUsageObservedAt, requested.BackingFilesystem = nil, nil
+	requested.QuotaStatus, requested.QuotaError, requested.QuotaSharedWith = "", "", ""
 	requested.QuotaEnforcedBytes, requested.QuotaAllocatedBytes = 0, 0
 	requested.UpdatedAt = service.now().UTC()
 	if err := service.repository.PutSharedSpace(ctx, requested); err != nil {
 		return domain.SharedSpace{}, err
 	}
+	if attachingOwnerVolume {
+		service.invalidateCapacity(requested.ID)
+	}
 	reconciled, err := service.reconcileSpaceLocked(ctx, requested, nodes)
-	reconciled.FileOwners = nil
+	service.describeSpace(ctx, &reconciled)
 	return reconciled, err
+}
+
+// Single-volume mutation responses carry the same role as the collection.
+func (service *Service) describeSpace(ctx context.Context, space *domain.SharedSpace) {
+	space.FileOwners = nil
+	if spaces, err := service.repository.ListSharedSpaces(ctx); err == nil {
+		space.Primary = space.ID != "" && space.ID == domain.PrimarySharedSpaceID(spaces)
+	}
 }
 
 func (service *Service) Reconcile(ctx context.Context) error {
@@ -343,8 +515,53 @@ func (service *Service) Reconcile(ctx context.Context) error {
 			spaces = append(spaces, ensured)
 		}
 	}
+	// Pin the role on upgraded databases before reconciling new owner volumes.
+	// This also protects the same primary while its Build source is offline.
+	primaryID := domain.PrimarySharedSpaceID(spaces)
+	for i := range spaces {
+		if spaces[i].ID == primaryID && !spaces[i].Primary {
+			spaces[i].Primary = true
+			if err := service.repository.PutSharedSpace(ctx, spaces[i]); err != nil {
+				return err
+			}
+			break
+		}
+	}
 	var failures []error
+	build, changed, buildErr := service.ensureBuildSpace(ctx, nodes, spaces)
+	if buildErr != nil {
+		failures = append(failures, buildErr)
+	} else if changed {
+		updated := false
+		for i := range spaces {
+			if spaces[i].ID == build.ID {
+				spaces[i], updated = build, true
+				break
+			}
+		}
+		if !updated {
+			spaces = append(spaces, build)
+		}
+	}
 	for _, space := range spaces {
+		if space.ID == domain.BuildSpaceID && buildErr != nil {
+			message := buildErr.Error()
+			if space.Status == "failed" && len(space.Results) > 0 && space.Results[0].Message == message {
+				continue
+			}
+			space.Status = "failed"
+			for i := range space.Results {
+				space.Results[i].Status, space.Results[i].Message = "path_pending", message
+			}
+			if len(space.Results) == 0 {
+				space.Results = []domain.SharedSpaceNodeResult{{NodeID: space.SourceNodeID, Status: "failed", Message: message}}
+			}
+			space.UpdatedAt = service.now().UTC()
+			if err := service.repository.PutSharedSpace(ctx, space); err != nil {
+				failures = append(failures, err)
+			}
+			continue
+		}
 		if _, reconcileErr := service.reconcileSpaceLocked(ctx, space, nodes); reconcileErr != nil {
 			failures = append(failures, reconcileErr)
 		}
@@ -357,7 +574,7 @@ func (service *Service) ensureDefaultLocked(ctx context.Context, nodes []domain.
 		return domain.SharedSpace{}, false, nil
 	}
 	for _, space := range spaces {
-		if space.ID == "share_default" {
+		if space.ID == domain.DefaultSpaceID {
 			currentSource, sourceErr := service.nodes.GetNode(ctx, space.SourceNodeID)
 			if sourceErr == nil && defaultSourceEligible(currentSource) && nodeListed(nodes, currentSource.ID) {
 				return domain.SharedSpace{}, false, nil
@@ -370,6 +587,14 @@ func (service *Service) ensureDefaultLocked(ctx context.Context, nodes []domain.
 			if !ok {
 				return domain.SharedSpace{}, false, nil
 			}
+			// Keep an in-flight operation on its verified source. A later
+			// reconciliation retries failover after the last transfer finishes.
+			gate, done := service.volumes.reference(space.ID)
+			defer done()
+			if !gate.TryLock() {
+				return domain.SharedSpace{}, false, nil
+			}
+			defer gate.Unlock()
 			space.SourceNodeID = replacement.ID
 			space.Status = "applying"
 			space.Results = nil
@@ -381,13 +606,16 @@ func (service *Service) ensureDefaultLocked(ctx context.Context, nodes []domain.
 			return space, true, nil
 		}
 	}
+	if len(spaces) != 0 {
+		return domain.SharedSpace{}, false, nil
+	}
 	source, ok := selectDefaultSource(nodes, "")
 	if !ok {
 		return domain.SharedSpace{}, false, nil
 	}
 	now := service.now().UTC()
 	space := domain.SharedSpace{
-		ID: "share_default", Name: "XirangShare", SourceNodeID: source.ID,
+		ID: domain.DefaultSpaceID, Primary: true, Name: "XirangShare", SourceNodeID: source.ID,
 		SourcePath: service.defaultSourcePath, MountPath: service.defaultMountPath,
 		Target: domain.SharedSpaceAll, Status: "applying",
 		FileOwners: map[string]domain.SharedFileOwner{}, CreatedAt: now, UpdatedAt: now,
@@ -436,7 +664,19 @@ func (service *Service) reconcileSpaceLocked(ctx context.Context, space domain.S
 
 	results := make([]domain.SharedSpaceNodeResult, 0, len(desiredTargets)+1)
 	status := "active"
-	if !sourceExported {
+	var ownerPlans map[string]ownerClientPaths
+	var ownerExportErr error
+	build := space.Purpose == domain.SharedSpacePurposeBuild
+	if build {
+		ownerPlans, ownerExportErr = service.reconcileOwnerExport(ctx, source, space, desiredTargets, previousTargets)
+		sourceExported = ownerExportErr == nil
+		if sourceExported {
+			results = append(results, domain.SharedSpaceNodeResult{NodeID: source.ID, Status: "exported"})
+		} else {
+			results = append(results, domain.SharedSpaceNodeResult{NodeID: source.ID, Status: "failed", Message: ownerExportErr.Error()})
+			status = "failed"
+		}
+	} else if !sourceExported {
 		if _, exportErr := service.runner.Run(ctx, source, "export", space.ID, space.SourcePath); exportErr != nil {
 			results = append(results, domain.SharedSpaceNodeResult{NodeID: source.ID, Status: "failed", Message: exportErr.Error()})
 			status = "failed"
@@ -448,8 +688,22 @@ func (service *Service) reconcileSpaceLocked(ctx context.Context, space domain.S
 		results = append(results, domain.SharedSpaceNodeResult{NodeID: source.ID, Status: "exported"})
 	}
 
+	if sourceExported && !build {
+		ownerPlans, ownerExportErr = service.reconcileOwnerExport(ctx, source, space, desiredTargets, previousTargets)
+		if ownerExportErr != nil {
+			results[0].Message = ownerExportErr.Error()
+			status = "degraded"
+		}
+	}
+	// Reuse the source verification across all clients that need a mount this
+	// pass. A local-only target also checks its generation and live quota.
+	checkRemoteOwner := sync.OnceValue(func() error {
+		_, err := service.runner.Run(ctx, source, "stats", space.ID, space.SourcePath, "owner", space.OwnerGeneration)
+		return err
+	})
+
 	for nodeID, previous := range previousTargets {
-		if desiredIDs[nodeID] || previous.Status == "failed" {
+		if desiredIDs[nodeID] || previous.Status == "failed" && space.OwnerGeneration == "" {
 			continue
 		}
 		target, exists := nodeByID[nodeID]
@@ -463,6 +717,13 @@ func (service *Service) reconcileSpaceLocked(ctx context.Context, space domain.S
 			status = "degraded"
 			continue
 		}
+		if target.ID != source.ID && space.OwnerGeneration != "" {
+			if _, err := service.runner.Run(ctx, target, "unmount", ownerstorage.MountID(space.ID), ownerstorage.MountPath(space.ID)); err != nil {
+				results = append(results, domain.SharedSpaceNodeResult{NodeID: nodeID, Status: "unmount_failed", Message: err.Error()})
+				status = "degraded"
+				continue
+			}
+		}
 		if target.ID != source.ID || space.SourcePath != space.MountPath {
 			if _, unmountErr := service.runner.Run(ctx, target, "unmount", space.ID, space.MountPath); unmountErr != nil {
 				results = append(results, domain.SharedSpaceNodeResult{NodeID: nodeID, Status: "unmount_failed", Message: unmountErr.Error()})
@@ -474,7 +735,7 @@ func (service *Service) reconcileSpaceLocked(ctx context.Context, space domain.S
 	for _, target := range desiredTargets {
 		// Rolling upgrades retain an older Agent's confirmed mount. It cannot
 		// acknowledge the new path-change contract until its capability appears.
-		if service.paths != nil && !slices.Contains(target.Capabilities, mountcontrol.PathCapability) {
+		if !build && target.ID != source.ID && service.paths != nil && ownerPlans == nil && !slices.Contains(target.Capabilities, mountcontrol.PathCapability) {
 			if previous, ok := previousTargets[target.ID]; ok && (previous.Status == "mounted" || previous.Status == "available") {
 				results = append(results, previous)
 				continue
@@ -483,10 +744,31 @@ func (service *Service) reconcileSpaceLocked(ctx context.Context, space domain.S
 		var selected *networkhealth.Path
 		var selectedPaths []networkhealth.Path
 		if service.paths != nil && target.ID != source.ID {
-			paths, pathErr := service.paths.Paths(ctx, target.ID, source.ID)
+			var paths []networkhealth.Path
+			var pathErr error
+			var pathMessage = "waiting for a fresh reciprocal network path"
+			plan, managed := ownerPlans[target.ID]
+			if managed {
+				paths, pathMessage = plan.paths, plan.problem
+			} else {
+				paths, pathErr = service.paths.Paths(ctx, target.ID, source.ID)
+			}
 			if pathErr != nil || len(paths) == 0 {
 				previous := previousTargets[target.ID]
-				previous.NodeID, previous.Status, previous.Message = target.ID, "path_pending", "waiting for a fresh reciprocal network path"
+				// Carry a recent confirmation through a reciprocal probe gap
+				// only while the exact client is still authenticated and its
+				// existing rule can be retained. This never mounts or grants.
+				if managed && sourceExported && ownerExportErr == nil && source.CertificateRevokedAt == nil && !nodeNotOnline(source) &&
+					plan.verifiedKeep && previous.Status == "mounted" && previous.OwnerGeneration == space.OwnerGeneration &&
+					previous.ClientAddress == plan.keep && mountCheckFresh(previous, space.ID, service.now()) {
+					results = append(results, previous)
+					continue
+				}
+				previous.OwnerClientAddress = confirmedOwnerAddress(previous, space.OwnerGeneration)
+				if managed && ownerExportErr == nil && plan.keep == "" {
+					previous.OwnerClientAddress = ""
+				}
+				previous.NodeID, previous.Status, previous.Message = target.ID, "path_pending", pathMessage
 				results = append(results, previous)
 				if status != "failed" {
 					status = "degraded"
@@ -496,13 +778,34 @@ func (service *Service) reconcileSpaceLocked(ctx context.Context, space domain.S
 			selected = &paths[0]
 			selectedPaths = paths
 		}
-		if previous, exists := previousTargets[target.ID]; exists &&
+		if ownerPlans != nil && target.ID != source.ID && !slices.Contains(target.Capabilities, mountcontrol.PathCapability) {
+			previous := previousTargets[target.ID]
+			if previous.OwnerGeneration != space.OwnerGeneration || previous.Status != "mounted" || selected == nil || previous.ClientAddress != selected.SourceAddress {
+				previous.OwnerClientAddress = confirmedOwnerAddress(previous, space.OwnerGeneration)
+				previous.NodeID, previous.Status, previous.Message = target.ID, "path_pending", "waiting for worker path-selection capability"
+				if status != "failed" {
+					status = "degraded"
+				}
+			}
+			results = append(results, previous)
+			continue
+		}
+		localOwner := target.ID == source.ID && space.OwnerGeneration != ""
+		if previous, exists := previousTargets[target.ID]; exists && (!build || sourceExported) &&
 			(previous.Status == "mounted" || previous.Status == "available") &&
-			(selected == nil || previous.SourceAddress == selected.TargetAddress && previous.ClientAddress == selected.SourceAddress && previous.NetworkInterface == selected.SourceInterface) {
+			(!localOwner || !nodeNotOnline(target) && mountCheckFresh(previous, space.ID, service.now())) &&
+			previous.OwnerGeneration == space.OwnerGeneration && (selected == nil || ((previous.MountCheckedAt == 0 || mountCheckFresh(previous, space.ID, service.now())) && previous.SourceAddress == selected.TargetAddress && previous.ClientAddress == selected.SourceAddress && previous.NetworkInterface == selected.SourceInterface)) {
+			if selected != nil && previous.MountCheckedAt == 0 {
+				// Schedule old receipts for a staggered first check after upgrade.
+				previous.MountCheckedAt = service.now().Unix()
+			}
 			results = append(results, previous)
 			continue
 		}
 		result := domain.SharedSpaceNodeResult{NodeID: target.ID, Status: "mounted"}
+		if ownerPlans != nil {
+			result.OwnerClientAddress = confirmedOwnerAddress(previousTargets[target.ID], space.OwnerGeneration)
+		}
 		switch {
 		case !sourceExported:
 			result.Status, result.Message = "failed", "source export is unavailable"
@@ -513,9 +816,27 @@ func (service *Service) reconcileSpaceLocked(ctx context.Context, space domain.S
 		default:
 			// Mount commands address the authenticated Agent by node ID. A
 			// compute node needs neither an SSH account nor an inbound address.
+			mountHost := source.ManagementAddress
+			if target.ID == source.ID {
+				// The export and its alias are on the same host. An old
+				// enrollment address can now identify a different machine.
+				mountHost = "127.0.0.1"
+				if slices.Contains(target.Capabilities, mountcontrol.PathCapability) {
+					for _, address := range []string{"127.0.0.1", "::1"} {
+						selectedPaths = append(selectedPaths, networkhealth.Path{TargetAddress: address, SourceAddress: address, SourceInterface: "lo"})
+					}
+					// Support servers bound to a specific address. Repath verifies
+					// the route is local and probes nfsd before mounting.
+					if ip := net.ParseIP(source.ManagementAddress); ip != nil && ip.IsGlobalUnicast() {
+						address := ip.String()
+						selectedPaths = append(selectedPaths, networkhealth.Path{TargetAddress: address, SourceAddress: address, SourceInterface: "lo"})
+					}
+					selected = &selectedPaths[0]
+				}
+			}
 			var mountErr error
 			if selected == nil {
-				_, mountErr = service.runner.Run(ctx, target, "mount", space.ID, source.ManagementAddress, space.SourcePath, space.MountPath)
+				_, mountErr = service.runner.Run(ctx, target, "mount", space.ID, mountHost, space.SourcePath, space.MountPath)
 			} else {
 				for _, path := range selectedPaths {
 					_, mountErr = service.runner.Run(ctx, target, "repath", space.ID, path.TargetAddress, space.SourcePath, space.MountPath, path.SourceAddress, path.SourceInterface)
@@ -532,13 +853,54 @@ func (service *Service) reconcileSpaceLocked(ctx context.Context, space domain.S
 			}
 			if mountErr != nil {
 				result.Status, result.Message = "failed", mountErr.Error()
+				if errors.Is(mountErr, mountcontrol.ErrRepathDeferred) {
+					result.Status = "path_pending"
+				}
 				if selected != nil {
 					result.SourceAddress, result.ClientAddress, result.NetworkInterface = "", "", ""
 				}
 			}
 		}
-		if result.Status == "failed" && status != "failed" {
+		if (result.Status == "mounted" || result.Status == "available") && space.OwnerGeneration != "" {
+			var mountErr error
+			if localOwner {
+				_, mountErr = service.runner.Run(ctx, source, "stats", space.ID, space.SourcePath, "owner-local", space.OwnerGeneration)
+			} else if ownerExportErr != nil {
+				mountErr = ownerExportErr
+			} else {
+				mountErr = checkRemoteOwner()
+			}
+			if target.ID != source.ID && mountErr == nil {
+				p := ownerstorage.MountPath(space.ID)
+				if selected == nil {
+					_, mountErr = service.runner.Run(ctx, target, "mount", ownerstorage.MountID(space.ID), source.ManagementAddress, p, p)
+				} else {
+					_, mountErr = service.runner.Run(ctx, target, "repath", ownerstorage.MountID(space.ID), result.SourceAddress, p, p, result.ClientAddress, result.NetworkInterface)
+				}
+			}
+			if mountErr != nil {
+				result.Status, result.Message = "failed", mountErr.Error()
+				if errors.Is(mountErr, mountcontrol.ErrRepathDeferred) {
+					result.Status = "path_pending"
+				}
+			} else {
+				result.OwnerGeneration = space.OwnerGeneration
+				if localOwner {
+					result.MountCheckedAt = service.now().Unix()
+				}
+				if ownerPlans != nil {
+					result.OwnerClientAddress = result.ClientAddress
+				}
+			}
+		}
+		if (result.Status == "failed" || result.Status == "path_pending") && status != "failed" {
 			status = "degraded"
+		}
+		if selected != nil && result.Status == "mounted" {
+			if build {
+				result.OwnerClientAddress = result.ClientAddress
+			}
+			result.MountCheckedAt = service.now().Unix()
 		}
 		results = append(results, result)
 	}
@@ -547,6 +909,15 @@ func (service *Service) reconcileSpaceLocked(ctx context.Context, space domain.S
 	}
 	space.Status, space.Results, space.UpdatedAt = status, results, service.now().UTC()
 	return space, service.repository.PutSharedSpace(ctx, space)
+}
+
+// Spread positive mount rechecks across nodes. A successful receipt from a
+// previous boot cannot indefinitely mask an unavailable owner submount.
+func mountCheckFresh(r domain.SharedSpaceNodeResult, space string, now time.Time) bool {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(space + "/" + r.NodeID))
+	age := now.Unix() - r.MountCheckedAt
+	return r.MountCheckedAt > 0 && age >= 0 && age < 300+int64(h.Sum32()%180)
 }
 
 // Only a confirmed tombstone permits forgetting a mount result. An absent
@@ -592,14 +963,34 @@ func sharedSpaceResultsEqual(left, right []domain.SharedSpaceNodeResult) bool {
 	return true
 }
 
+// Run under service.mu before removing a share or detaching its user data.
+func (service *Service) requireRemovable(ctx context.Context, space domain.SharedSpace) error {
+	if space.Primary || domain.ProtectedSharedSpace(space.ID, "") {
+		return fmt.Errorf("%w: the primary shared volume and managed Build cannot be removed", ErrInvalid)
+	}
+	spaces, err := service.repository.ListSharedSpaces(ctx)
+	if err != nil {
+		return err
+	}
+	if domain.ProtectedSharedSpace(space.ID, domain.PrimarySharedSpaceID(spaces)) {
+		return fmt.Errorf("%w: the primary shared volume cannot be removed", ErrInvalid)
+	}
+	return nil
+}
+
 func (service *Service) Delete(ctx context.Context, id string) error {
+	release := service.volumes.acquire(id, true)
+	defer release()
 	service.mu.Lock()
 	defer service.mu.Unlock()
-	if id == "share_default" && safePath(service.defaultSourcePath) && safePath(service.defaultMountPath) {
-		return fmt.Errorf("%w: the default shared space cannot be deleted", ErrInvalid)
+	if domain.ProtectedSharedSpace(id, "") {
+		return fmt.Errorf("%w: the primary shared volume and managed Build cannot be removed", ErrInvalid)
 	}
 	space, err := service.repository.GetSharedSpace(ctx, id)
 	if err != nil {
+		return err
+	}
+	if err := service.requireRemovable(ctx, space); err != nil {
 		return err
 	}
 	source, _ := service.nodes.GetNode(ctx, space.SourceNodeID)
@@ -623,6 +1014,11 @@ func (service *Service) Delete(ctx context.Context, id string) error {
 		}
 	}
 	for _, target := range targets {
+		if target.ID != source.ID && space.OwnerGeneration != "" {
+			if _, err := service.runner.Run(ctx, target, "unmount", ownerstorage.MountID(space.ID), ownerstorage.MountPath(space.ID)); err != nil {
+				failures = append(failures, err)
+			}
+		}
 		if target.ID == source.ID && space.SourcePath == space.MountPath {
 			continue
 		}
@@ -630,6 +1026,13 @@ func (service *Service) Delete(ctx context.Context, id string) error {
 			failures = append(failures, err)
 		}
 	}
+	if space.OwnerGeneration != "" && slices.Contains(source.Capabilities, mountcontrol.OwnerExportCapability) {
+		if _, err := service.runner.Run(ctx, source, "owner-export-clients", space.ID, space.OwnerGeneration); err != nil {
+			return errors.Join(append(failures, err)...)
+		}
+		delete(service.ownerExports, space.ID)
+	}
+
 	if _, err := service.runner.Run(ctx, source, "unexport", space.ID, space.SourcePath); err != nil {
 		failures = append(failures, err)
 	}
@@ -667,17 +1070,21 @@ func (runner SSHRunner) Run(ctx context.Context, node domain.Node, arguments ...
 }
 
 func (runner SSHRunner) RunStream(ctx context.Context, node domain.Node, input io.Reader, output io.Writer, arguments ...string) error {
-	if node.ManagementAddress == "" || node.SSHUser == "" || len(arguments) == 0 {
+	if len(arguments) == 0 {
 		return ErrInvalid
+	}
+	if node.ManagementAddress == "" || node.SSHUser == "" {
+		return fmt.Errorf("%w: management address or SSH user missing", ErrSourceFileAccessUnavailable)
 	}
 	remote := []string{"sudo", "-n", "/usr/local/bin/xirang-agent", "mount-helper"}
 	remote = append(remote, arguments...)
 	address := node.ManagementAddress
 	var routeArgs []string
+	strictHostKeyChecking := "accept-new"
 	if runner.Paths != nil {
 		paths, err := runner.Paths.Paths(ctx, "", node.ID)
 		if err != nil {
-			return fmt.Errorf("select file transfer network path: %w", err)
+			return fmt.Errorf("%w: select file transfer network path: %w", ErrSourceFileAccessUnavailable, err)
 		}
 		for _, path := range paths {
 			if networkhealth.CheckRoute(ctx, path) != nil {
@@ -691,16 +1098,17 @@ func (runner SSHRunner) RunStream(ctx context.Context, node domain.Node, input i
 			connection.Close()
 			address = path.TargetAddress
 			// Preserve the known host identity when its transport IP changes.
-			routeArgs = []string{"-b", path.SourceAddress, "-o", "HostKeyAlias=" + node.ManagementAddress, "-o", "StrictHostKeyChecking=yes"}
+			strictHostKeyChecking = "yes"
+			routeArgs = []string{"-b", path.SourceAddress, "-o", "HostKeyAlias=" + node.ManagementAddress}
 			break
 		}
 		if len(paths) > 0 && len(routeArgs) == 0 {
-			return errors.New("no observed file transfer path is currently reachable")
+			return fmt.Errorf("%w: no observed file transfer path is currently reachable", ErrSourceFileAccessUnavailable)
 		}
 	}
 	commandArguments := []string{
-		"-i", runner.KeyPath, "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
-		"-o", "StrictHostKeyChecking=accept-new", "-o", "UserKnownHostsFile=" + runner.KnownHostsPath,
+		"-T", "-i", runner.KeyPath, "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+		"-o", "StrictHostKeyChecking=" + strictHostKeyChecking, "-o", "UserKnownHostsFile=" + runner.KnownHostsPath,
 	}
 	commandArguments = append(routeArgs, commandArguments...)
 	commandArguments = append(commandArguments, node.SSHUser+"@"+address)
@@ -715,6 +1123,10 @@ func (runner SSHRunner) RunStream(ctx context.Context, node domain.Node, input i
 		message := strings.TrimSpace(errorOutput.String())
 		if len(message) > 512 {
 			message = message[len(message)-512:]
+		}
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && (exit.ExitCode() == 255 || strings.HasPrefix(message, "sudo:")) {
+			return fmt.Errorf("%w on %s: %s", ErrSourceFileAccessUnavailable, node.Name, message)
 		}
 		return fmt.Errorf("mount command on %s failed: %s", node.Name, message)
 	}

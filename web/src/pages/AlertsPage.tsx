@@ -1,15 +1,16 @@
+import { pollWhileVisible, watchWhileVisible } from "../lib/telemetry-polling";
 import { useEffect, useMemo, useState } from "react";
 import { acknowledgeAlert, getAlertDeliveries, getAlerts, ignoreAlert, retryAlertDelivery, watchAlerts } from "../api/client";
 import type { Alert, AlertDelivery, AlertWebhookStatus } from "../api/contracts";
-import { clockTime, formatBitRate, relativeTime } from "../lib/format";
-import { isActiveAlert, mergeAlerts } from "../lib/alerts";
+import { formatBitRate, formatLastUpdate, relativeTime, shortID } from "../lib/format";
+import { alertKindLabel, isActiveAlert, mergeAlerts } from "../lib/alerts";
 import { usePreferences } from "../app/preferences";
 
 type AlertView = "active" | "critical" | "ignored" | "history" | "all";
 const alertViews: AlertView[] = ["active", "critical", "ignored", "history", "all"];
 
 export function AlertsPage({ token, canManage }: { token: string; canManage: boolean }) {
-  const { refreshMs, t } = usePreferences();
+  const { polling, t } = usePreferences();
   const [alerts, setAlerts] = useState<Alert[]>([]);
   const [deliveries, setDeliveries] = useState<AlertDelivery[]>([]);
   const [webhook, setWebhook] = useState<AlertWebhookStatus>({ enabled: false });
@@ -23,72 +24,54 @@ export function AlertsPage({ token, canManage }: { token: string; canManage: boo
   const [lastUpdatedAt, setLastUpdatedAt] = useState("");
 
   useEffect(() => {
-    const controller = new AbortController();
-    getAlerts(token, true, controller.signal).then((items) => {
+    const refresh = (signal: AbortSignal) => getAlerts(token, true, signal).then((items) => {
+      if (signal.aborted) return;
       setAlerts((current) => sortAlerts(mergeAlerts(current, items)));
       setLoading(false);
-      setError("");
       setLastUpdatedAt(new Date().toISOString());
     }).catch((cause) => {
-      if (!controller.signal.aborted) {
+      if (!signal.aborted) {
         setLoading(false);
         setError(cause instanceof Error ? cause.message : "Unable to load alerts");
       }
+      return false;
     });
-    return () => controller.abort();
-  }, [token]);
+    return pollWhileVisible(refresh, polling);
+  }, [token, polling]);
 
   useEffect(() => {
-    const controller = new AbortController();
-    const refresh = async () => {
+    const refresh = async (signal: AbortSignal) => {
       try {
-        const result = await getAlertDeliveries(token, 200, controller.signal);
-        if (!controller.signal.aborted) {
+        const result = await getAlertDeliveries(token, 200, signal);
+        if (!signal.aborted) {
           setDeliveries(result.items);
           setWebhook(result.webhook);
           setDeliveryError("");
         }
       } catch (cause) {
-        if (!controller.signal.aborted) setDeliveryError(cause instanceof Error ? cause.message : "Unable to load webhook deliveries");
+        if (!signal.aborted) setDeliveryError(cause instanceof Error ? cause.message : "Unable to load webhook deliveries");
+        return false;
       }
     };
-    void refresh();
-    const interval = window.setInterval(() => void refresh(), refreshMs);
-    return () => {
-      controller.abort();
-      window.clearInterval(interval);
-    };
-  }, [token, refreshMs]);
+    return pollWhileVisible(refresh, polling);
+  }, [token, polling]);
 
   useEffect(() => {
-    const controller = new AbortController();
-    let retry: number | undefined;
-    const connect = async () => {
-      try {
-        await watchAlerts(token, (update) => {
-          setAlerts((current) => sortAlerts(mergeAlerts(current, [update])));
-          setError("");
-          setLastUpdatedAt(new Date().toISOString());
-        }, () => {
-          setStreaming(true);
-          setError("");
-          setLastUpdatedAt(new Date().toISOString());
-        }, controller.signal);
-      } catch {
-        // Clean EOF and transport failure both reconnect with bounded delay.
-      }
-      if (!controller.signal.aborted) {
-        setStreaming(false);
-        setError(t("告警事件流已断开，正在重连…", "Alert event stream disconnected; reconnecting…"));
-        retry = window.setTimeout(connect, 1500);
-      }
-    };
-    void connect();
-    return () => {
-      controller.abort();
-      if (retry !== undefined) window.clearTimeout(retry);
+    const stop = watchWhileVisible(signal => watchAlerts(token, update => {
+      if (signal.aborted) return;
+      setAlerts(current => sortAlerts(mergeAlerts(current, [update])));
+      setError("");
+      setLastUpdatedAt(new Date().toISOString());
+    }, () => {
+      if (signal.aborted) return;
+      setStreaming(true);
+      setError("");
+      setLastUpdatedAt(new Date().toISOString());
+    }, signal), () => {
       setStreaming(false);
-    };
+      setError(t("告警事件流已断开，正在重连…", "Alert event stream disconnected; reconnecting…"));
+    });
+    return () => { stop(); setStreaming(false); };
   }, [token, t]);
 
   const selected = alerts.find((alert) => alert.id === selectedID) ?? null;
@@ -121,11 +104,22 @@ export function AlertsPage({ token, canManage }: { token: string; canManage: boo
   }
 
   async function ignore(alert: Alert) {
-    if (!window.confirm(t(`确认忽略这条告警？\n${alert.summary}`, `Ignore this alert?\n${alert.summary}`))) return;
+    const confirmation = alert.sourceNodeId
+      ? t(`忽略节点 ${alert.sourceNodeId} 的全部“${alertKindLabel(alert.kind, t)}”告警？\n${alert.summary}`, `Ignore all ${alertKindLabel(alert.kind, t)} alerts on node ${alert.sourceNodeId}?\n${alert.summary}`)
+      : t(`确认忽略这条告警？\n${alert.summary}`, `Ignore this alert?\n${alert.summary}`);
+    if (!window.confirm(confirmation)) return;
     setError(""); setBusyID(alert.id);
     try {
       const updated = await ignoreAlert(alert.id, alert.revision, token);
       setAlerts((current) => sortAlerts(mergeAlerts(current, [updated])));
+      // Reload the committed group, including peers not in this page yet. SSE
+      // can be disconnected or drop a burst; never fabricate peer revisions.
+      try {
+        const items = await getAlerts(token, true);
+        setAlerts((current) => sortAlerts(mergeAlerts(current, items)));
+      } catch {
+        setError(t("已忽略，告警列表刷新失败，正在重试。", "Ignored; alert list refresh failed. Retrying."));
+      }
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Unable to ignore alert");
     } finally { setBusyID(""); }
@@ -146,7 +140,7 @@ export function AlertsPage({ token, canManage }: { token: string; canManage: boo
       <div>
         <h1>{t("告警中心", "Alerts")}</h1>
       </div>
-      <div className={`live-indicator ${streaming ? "" : "live-indicator--warning"}`} title={streaming ? undefined : t("告警流重连中", "Alert stream reconnecting")}><span />{lastUpdatedAt ? `${t("更新于", "Updated at")} ${clockTime(lastUpdatedAt)}` : t("等待更新", "Waiting for update")}</div>
+      <div className={`live-indicator ${streaming ? "" : "live-indicator--warning"}`} title={streaming ? undefined : t("告警流重连中", "Alert stream reconnecting")}><span />{formatLastUpdate(lastUpdatedAt, t)}</div>
     </header>
 
     <div className="alert-summary" aria-label={t("告警摘要", "Alert summary")}>
@@ -180,7 +174,7 @@ export function AlertsPage({ token, canManage }: { token: string; canManage: boo
           <div className="alert-main">
             <div className="alert-title-line"><button type="button" className="alert-select" aria-label={t(`查看告警：${alert.summary}`, `View alert: ${alert.summary}`)} onClick={() => setSelectedID(alert.id)}>{alertTitle(alert, t)}</button><span className={`alert-status alert-status--${alert.status}`}>{statusLabel(alert.status, t)}</span></div>
             <p>{alert.summary}</p>
-            <div className="alert-context">{alert.sourceNodeId && <span>NODE <strong>{shortID(alert.sourceNodeId)}</strong></span>}<span>TYPE <strong>{kindLabel(alert.kind, t)}</strong></span>{alert.kind === "interface_health" && <><span>RATE <strong>{formatBitRate(alert.observedBits ?? 0)}</strong></span><span>DROP <strong>{formatRatio(alert.dropRatio)}</strong></span></>}{latestDeliveries.get(alert.id) && <span>WEBHOOK <strong className={`delivery-text--${latestDeliveries.get(alert.id)?.state}`}>{deliveryLabel(latestDeliveries.get(alert.id)!.state, t)}</strong></span>}</div>
+            <div className="alert-context">{alert.sourceNodeId && <span>NODE <strong>{shortID(alert.sourceNodeId)}</strong></span>}<span>TYPE <strong>{alertKindLabel(alert.kind, t)}</strong></span>{alert.kind === "interface_health" && <><span>RATE <strong>{formatBitRate(alert.observedBits ?? 0)}</strong></span><span>DROP <strong>{formatRatio(alert.dropRatio)}</strong></span></>}{latestDeliveries.get(alert.id) && <span>WEBHOOK <strong className={`delivery-text--${latestDeliveries.get(alert.id)?.state}`}>{deliveryLabel(latestDeliveries.get(alert.id)!.state, t)}</strong></span>}</div>
           </div>
           <div className="alert-timing"><strong>{relativeTime(alert.lastObservedAt)}</strong><small>{t("持续", "Duration")} {duration(alert.firstObservedAt, alert.resolvedAt || alert.lastObservedAt, t)}</small></div>
           <div className="alert-row-action">{canManage && alert.status === "firing" ? <button type="button" onClick={(event) => { event.stopPropagation(); void acknowledge(alert); }}>{t("确认", "Acknowledge")}</button> : <span>{t("查看", "View")} →</span>}{canManage && isActiveAlert(alert) && <button type="button" disabled={busyID === alert.id} onClick={(event) => { event.stopPropagation(); void ignore(alert); }}>{t("忽略", "Ignore")}</button>}</div>
@@ -201,7 +195,7 @@ function AlertInspector({ alert, delivery, webhook, onRetry, t }: { alert: Alert
     <p>{alert.summary}</p>
     <dl>
       {alert.sourceNodeId && <div><dt>Node</dt><dd>{alert.sourceNodeId}</dd></div>}
-      <div><dt>Condition type</dt><dd>{kindLabel(alert.kind, t)}</dd></div>
+      <div><dt>Condition type</dt><dd>{alertKindLabel(alert.kind, t)}</dd></div>
       {alert.kind === "interface_health" && <><div><dt>Interface rate</dt><dd>{formatBitRate(alert.observedBits ?? 0)}</dd></div>
       <div><dt>Dropped packets</dt><dd>{formatPacketRate(alert.droppedPacketsPerSecond)}</dd></div>
       <div><dt>Error packets</dt><dd>{formatPacketRate(alert.errorPacketsPerSecond)}</dd></div>
@@ -233,12 +227,10 @@ function viewLabel(view: AlertView, t: (zh: string, en: string) => string): stri
 function viewCount(view: AlertView, alerts: Alert[]): number { return alerts.filter((alert) => view === "active" ? isActiveAlert(alert) : view === "critical" ? alert.severity === "critical" && isActiveAlert(alert) : view === "ignored" ? alert.status === "ignored" : view === "history" ? alert.status === "resolved" : true).length; }
 function statusLabel(status: Alert["status"], t: (zh: string, en: string) => string): string { return t(({ firing: "待处理", acknowledged: "已确认", ignored: "已忽略", resolved: "已恢复" })[status], ({ firing: "Firing", acknowledged: "Acknowledged", ignored: "Ignored", resolved: "Resolved" })[status]); }
 function severityLabel(severity: Alert["severity"], t: (zh: string, en: string) => string): string { return t(severity === "critical" ? "严重" : severity === "warning" ? "警告" : "信息", severity === "critical" ? "Critical" : severity === "warning" ? "Warning" : "Information"); }
-function kindLabel(kind: Alert["kind"], t: (zh: string, en: string) => string): string { return t(({ interface_health: "网络接口", job_storage: "作业存储", group_storage: "用户组配额", node_storage: "节点空间" })[kind], ({ interface_health: "Network interface", job_storage: "Job storage", group_storage: "Group quota", node_storage: "Node storage" })[kind]); }
-function alertTitle(alert: Alert, t: (zh: string, en: string) => string): string { return alert.sourceInterface || kindLabel(alert.kind, t); }
+function alertTitle(alert: Alert, t: (zh: string, en: string) => string): string { return alert.sourceInterface || alertKindLabel(alert.kind, t); }
 function formatRatio(value?: number): string { if (value === undefined) return "—"; return `${(value * 100).toFixed(value < .001 ? 3 : 2)}%`; }
 function formatPacketRate(value?: number): string { if (value === undefined) return "—"; return `${value.toFixed(value >= 10 ? 0 : value >= 1 ? 1 : 2)} pkt/s`; }
 function duration(start: string, end: string, t: (zh: string, en: string) => string): string { const seconds = Math.max(0, (Date.parse(end) - Date.parse(start)) / 1000); return seconds < 60 ? t(`${seconds.toFixed(0)} 秒`, `${seconds.toFixed(0)} seconds`) : seconds < 3600 ? t(`${Math.floor(seconds / 60)} 分钟`, `${Math.floor(seconds / 60)} minutes`) : t(`${Math.floor(seconds / 3600)} 小时`, `${Math.floor(seconds / 3600)} hours`); }
-function shortID(value: string): string { return value.length > 20 ? `${value.slice(0, 17)}…` : value; }
 function deliveryLabel(state: AlertDelivery["state"], t: (zh: string, en: string) => string): string { return t(({ pending: "等待投递", retrying: "自动重试中", delivered: "已送达", failed: "投递失败", suppressed: "已抑制" })[state], ({ pending: "Pending delivery", retrying: "Retrying", delivered: "Delivered", failed: "Delivery failed", suppressed: "Suppressed" })[state]); }
 
 function deliveryObjectives(deliveries: AlertDelivery[], now: number) {

@@ -2,23 +2,30 @@
 
 [English](USAGE.md) | [简体中文](USAGE.zh-CN.md)
 
-Applies to XIRANG **1.4.1**.
+[By role](FIELD_GUIDE.md) · [First install and upgrades](LIFECYCLE.md) · [Software, arrays and MPI](PARALLEL.md)
+
+Applies to XIRANG **1.7.0**.
 
 ## Sign-in and alert handling
 
 Account login is the default. Creating an API token leaves the current account
 session unchanged. Save the secret when it is shown; it is invalid after one
-successful authentication. Token sign-in exchanges it for an independent bounded
-session. The API token list shows used, expired and revoked credentials separately.
+successful authentication. Token sign-in exchanges it for a bounded
+session that is also revoked when its source token is revoked. The API token list shows used, expired and revoked credentials separately. After an upgrade, a legacy token session whose source cannot be verified requires a new sign-in.
 
-In the alert center, select **Ignore** and confirm the reviewed incident. It moves
-to **Ignored** and stops contributing to the node lamp; remaining faults can keep
-the lamp red or yellow. This does not declare a repair. Recovery and later recurrence,
-or a severity escalation, can trigger a new active condition.
+Preemption queues default to administrators. Administrators can grant selected user groups access and set their maximum preemption priority in Queue policies. The scheduler checks this permission again before interrupting a job.
+
+In the alert center, **Ignore** applies to all current alerts of the same problem
+type on the selected node, including new sources while that problem remains ignored.
+The records and current readings remain in **Ignored**. Changes in readings or
+severity do not reactivate them. Other nodes and other problem types remain active;
+the node lamp is recalculated accordingly. Node-less alerts are ignored individually.
+Ignore does not declare a repair. Sustained recovery closes the incident; a later
+recurrence starts a new incident once no ignored member of that type remains.
 
 ## Quick start
 
-1. Open `https://CONTROLLER_IP:8899` and create the first administrator.
+1. Open `https://CONTROLLER_IP:8899` and enter the credential from the controller data directory’s `setup.token` to create the first administrator.
 2. Create or review user groups, quotas, maximum runtime, and the default group.
 3. Enroll Agents from **Node access**, then assign management, compute, or storage
    roles under **Node status**. Roles may overlap. Assign at most one primary and
@@ -67,8 +74,21 @@ does not rename node identities, certificates or protocol identifiers.
 
 Settings are saved and backed up with the controller database and synchronized
 through external PostgreSQL state. Stale concurrent updates are rejected; reload
-before editing again. Regular users have neither the settings entry nor write
-permission on its API.
+before editing again. Local password users can manage their email under **My profile**. Branding, alert policy and notification administration require an administrator.
+
+## Log retention
+
+Administrators can open **Cluster settings → Log retention** to see how much space job output, build output and collected node health events occupy together. Enter a whole number of GiB (at least 1), or 0 for no total size limit. The default is 0. Each job stream still retains its output tail, and node health events retain their per-node count and age limits. When total usage exceeds the configured cap, XIRANG removes the oldest log data first, which can shorten those windows. Setting a cap below current usage permanently deletes older data after confirmation. The size setting applies to these logs; host system journals, current node status, billing and operation audit records retain their existing policies.
+
+## Email notifications and password recovery
+
+In **Cluster settings → Email notifications**, configure an SMTP relay and sender, then choose a notification category or create a rule. Each rule has an editable subject, message and recipient groups. Highlighted fields such as `{node}` and `{sensor}` are filled in when an event occurs. The nine triggers cover hardware errors, sustained high temperatures, offline nodes, low storage, scheduling failures, a daily digest, account activation, monthly usage statements and administrator announcements. The temperature preset requires the same sensor to remain above 90 °C for longer than 15 minutes. Welcome messages and statements go to the account owner. Select groups to narrow their audience, to route operational alerts, or to target an announcement.
+
+Administrators can view each address and its verification status in **Identity management → XIRANG accounts**. Choose **Edit email** to change or clear an address. Each replacement requires verification by its owner. Retired accounts are read-only.
+
+Open **My profile → Account details** to edit the display name. Saving an empty name restores the username. Under **Hourly bill**, select a UTC date to see CPU, memory, GPU and storage charges. Batch usage is attributed to the hour of its observation. Interactive samples that cross hours are prorated. Batch charges recorded only as daily totals before the upgrade appear under **Daily-only history**.
+
+Local users may supply an email at registration or change it under **My profile → Account details** after signing in with their password. Use **Verify email** with the code from the mailbox. To recover access, choose **Forgot password** on the sign-in screen, enter the username and verified address, then use the emailed code to set a new password. The code expires after 20 minutes. Existing sessions and tokens are revoked after reset.
 
 ## Alert and notification policy
 
@@ -91,6 +111,22 @@ view is not a complete long-term SLO. A successful HTTP response does not prove
 that a person received or read the message. Use arrow keys, Home and End to
 switch alert tabs; alert title buttons open details using the keyboard.
 
+## Overview heatmaps
+
+The bottom of Cluster overview shows load and temperature for each node. CPU and RAM show utilization, and GPU cells show the highest available reading across devices on that node. A dash means a reading is unavailable. Offline nodes and samples older than three minutes are labeled.
+
+## Node hardware
+
+Administrators can select individual nodes or **Select all nodes** under **Cluster settings → Maintenance → Node hardware**.
+Choose **Restart** or **Shut down**, review the node names and IDs, and confirm. Jobs and
+terminal sessions on these hosts will be interrupted. The request receipt shows each
+Agent’s response alongside the separately refreshed node status.
+
+A **Scheduled by systemd** receipt confirms the host scheduled the action. A missing
+receipt becomes **Outcome unknown** after 45 seconds. If the selection includes the
+active controller, its action waits for the other nodes to acknowledge scheduling.
+Reconnects never trigger another power request.
+
 ## System health and BMC
 
 Administrators can select a node in **System health** to inspect source status,
@@ -99,23 +135,18 @@ operator maintenance records. The Agent collects independently every 60 seconds.
 Older Agents without negotiated `host-health-v1` do not report this data. Missing,
 failed, stale and partial observations are explicit.
 
-- Linux journal collection starts within the last 24 hours and then resumes from
-  persistent cursors, reading up to 64 oldest new priority 0–4 entries and 64
-  correction/recovery keyword matches per collection. Missing cursors are reported
-  as coverage gaps; source retention and event rate still limit coverage.
-  It requires `journalctl` and access to the system journal. Windows Event Log,
-  OpenRC syslog, the full rasdaemon database and lossless history are not included.
-- An installed `ipmitool` and local IPMI device enable automatic detection;
-  `XIRANG_IPMI_TOOL` can explicitly configure the Agent tool. Up to 256 sensor
-  readings retain their units, states, critical thresholds and reported numerical
-  precision. Decimal places do not establish measurement accuracy; unavailable
-  readings are not fabricated.
-- SEL queries request the latest 128 entries and report full/overflowed logs. If
-  listing times out before returning records, a bounded direct query attempts to
-  read the latest standard event; coverage is then marked partial, with older
-  records missing. No log is cleared. BMC clock/timezone is not independently
-  calibrated: original date/time remains in the message and receipt time is used
-  for ordering. This channel cannot collect while the host or Agent is down.
+- Linux journal collection starts within the last 24 hours. It reads priority 0–4
+  messages and correction/recovery events incrementally. Missing cursors, access
+  failures and skipped records appear in collection status or coverage counters.
+  Reading requires `journalctl` and access to the system journal.
+- A local IPMI interface and `ipmitool` enable automatic BMC monitoring.
+  Nodes without an exposed interface or a configured BMC can operate normally.
+  When an interface or configured BMC is expected, a missing tool, access error
+  or failed query appears as a collection problem.
+- The Agent reads available SEL history in batches. **System health** reports
+  backfill progress and flags full or overflowed hardware logs. Original BMC
+  timing information is retained where available. The Agent leaves the hardware log
+  intact and the controller orders these observations by receipt time.
 - Each node retains up to 2,000 events for 30 days from first receipt. Source records
   are deduplicated. Older events, bursts and long outages can leave gaps. Automatic
   classification is a clue; inspect the original message.
@@ -136,8 +167,7 @@ Locator control requires host opt-in with `XIRANG_BMC_ALLOW_IDENTIFY=true`. Cons
 administrators may request a 120-second light or turn it off. Commands have expiry,
 replay records and auditing; the UI distinguishes queued, acknowledged, failed and
 unknown outcomes. BMC acknowledgement does not replace physical LED verification.
-Power changes, reboot, fan control, threshold writes, raw IPMI and SEL clearing are
-not exposed. Monitoring does not repair or alter hardware automatically.
+The locator is the only writable BMC action in this view.
 
 The Agent continues collection while its controller connection is unavailable.
 Selected events are stored locally and, with negotiated `host-event-outbox-v1`,
@@ -145,8 +175,9 @@ removed only after the controller confirms its durable commit. Retries are
 idempotent and do not replace current sensor snapshots. The queue is bounded by
 4,096 events, 16 MiB of encoded event content and seven days since capture,
 whichever is reached first; database overhead adds disk use. `event-outbox` reports
-cumulative unacknowledged evictions and journal cursor/skipped-record gaps. Such
-warnings persist across restart and do not prove an exact global loss count.
+cumulative unacknowledged evictions and coverage warnings for journal and SEL.
+These totals survive a restart. The current source status shows whether collection
+is healthy now.
 Controller retention remains 2,000 events per node and 30 days. A running Agent
 is required; this is not lossless archival or independent backup. Older controllers
 receive legacy snapshots while the pending queue stays bounded and delivery is
@@ -171,7 +202,7 @@ cluster join token.
 XIRANG uses fresh reciprocal probes to select inter-node paths: usable healthy
 links first, higher negotiated capacity next, then lower measured latency.
 Interface, address and route changes trigger new probes; periodic probes also
-refresh latency. Interface line rates are capacity bounds, not throughput tests.
+refresh latency. The Agent attempts three echoes per address pair and requires at least two replies. It reports their median RTT, averaging the two replies when exactly two succeed. A probe window retains unvisited paths with their original timestamps for up to 95 seconds. A measured failure or endpoint invalidation withdraws the affected evidence. Interface line rates are capacity bounds, not throughput tests.
 
 Agent control, controller HTTP transfers and SSH file operations select transport
 addresses without changing the enrolled TLS authority or SSH host identity. The
@@ -196,12 +227,20 @@ set of nodes. An all-node or group assignment is reconciled when membership chan
 Verify permissions and the displayed directory usage and source-filesystem capacity
 before scheduling jobs that use the path.
 
+The managed `Build` share sits beside the primary personal share on its storage
+node and follows the same node selection. All compute users can read software
+at `~/Build`; cluster administrators can install and update it. An existing
+managed Build tree retains its files when the dedicated share is created.
+
 Shared-space export, mount and capacity-limit changes use the Agent mTLS channel.
 New systemd installations enable `-shared-mount-control`; existing installations
 must add it explicitly, preserving other flags. Both endpoints need upgraded
 Agents, a running systemd host, root-owned programs and parent directories, and
-NFS client tools. Run `xirang-agent mount-check` from the installed protected path
-before restarting a drained node. The source still needs a management address for NFS. A node
+NFS client tools. A source also needs a running kernel NFS server and the
+`exportfs` and `rpc.nfsd` tools. Use `xirang-agent mount-check --export` on
+storage sources and `xirang-agent mount-check` on clients before restarting a
+drained node. Set `XIRANG_NFS_CLIENT_ONLY=1` for a client-only bundle installation.
+The source still needs a management address for NFS. A node
 without the capability fails explicitly; mutations never fall back to SSH. OpenRC
 hosts do not support this capability yet.
 
@@ -296,7 +335,14 @@ batch_space = share_default
 batch_file = inputs/gromacs-tpr.txt
 batch_arg = -s
 batch_nodes = 4
+batch_concurrency = 8
 ```
+
+`batch_concurrency` optionally limits concurrent children of an array or manifest to 1–1000.
+Weights set initial preferences. Busy nodes can be replaced within the candidate set.
+Each manifest item gets its own working directory. Send an optional `requestId` (up to 128 bytes)
+to `POST /api/v1/jobs/script` to recover the original jobs after a lost response.
+Keys are scoped to the account. A different script needs a new key.
 
 Each manifest line is appended to the base arguments, after `batch_arg` when it
 is present. The manifest is limited to 1 MiB and 1,000 items. Batch manifests
@@ -334,12 +380,7 @@ does not submit it automatically.
 
 ### Job templates
 
-New controllers publish three versioned starting points: a parallel CPU pi
-calculation, an NVIDIA CUDA vector-add test, and an ARM64 node acceptance test.
-Their architecture-specific executables are installed below
-`/srv/xirang/XirangShare/.xirang/artifacts/v1` and are reached through the same
-shared path on every node. The CUDA template requests one `nvidia.com/gpu` device
-and is eligible only on a node that advertises both inventory and enforcement.
+The CPU pi template uses a versioned program on the shared path. Check the mount, architecture and available resources before adjusting processes and iterations.
 
 Administrators manage templates from **Jobs → Template management**. A template is
 a complete `XIRANG 1` script and must pass the same server parser as a direct
@@ -348,9 +389,44 @@ not contain credentials. Users select **Load and edit**, review every field, and
 submit through the ordinary validation path; selecting a template never starts a
 job automatically.
 
+### Software library
+
+Choose a version in **Software library** and select **New job**. The job stores
+its exact selector, approved node IDs, SHA-256 digest, signature and runtime
+requirements. A script can use the `selector` from `GET /api/v1/software` as
+its `application` value. A bare application name retains automatic selection
+of the most recently mapped variant for each node.
+
+An administrator with a compute account can choose **Register from Build**.
+Select a Linux 64-bit ELF executable up to 1 GiB, enter the version and target
+architecture, and approve ready compute nodes with the Build volume mounted.
+Provide the expected SHA-256 digest when available. The corresponding
+`POST /api/v1/software` request uses a path relative to Build.
+
+```json
+{
+  "application": "solver",
+  "version": "1.0",
+  "path": "solver/bin/solve",
+  "architecture": "amd64",
+  "runtimeNodeIds": ["node-a", "node-b"],
+  "runtimeRequirements": {"libc.version": ">=2.31"}
+}
+```
+
+Registration copies one executable to a unique path below
+`Build/.xirang-software-v1`, verifies the stored checksum and signs the digest.
+Install its dynamic libraries and any MPI runtime on each target. Agents must
+trust the signing key to verify signatures. Keep shared snapshots available
+for queued jobs, including after unpublishing a version. Submitting
+`{"nodeIds":[]}` to `PUT /api/v1/builds/{id}/runtime-targets` unpublishes it.
+Build history cleanup preserves published versions and leaves shared snapshots
+in place. **Advanced builds** retains source builds, private outputs and SPDX
+manifests.
+
 ### GROMACS example
 
-GROMACS uses the ordinary build and script paths. On the Builds page, create
+GROMACS uses the ordinary build and script paths. In **Advanced builds**, create
 separate `gromacs` variants such as `amd64-nvidia`, `amd64-amd`, `arm64-nvidia`,
 and `amd64-cpu`. Select their runtime nodes and a shared output path. A recipe
 may contain ordered direct-argv steps, for example CMake configuration followed
@@ -386,6 +462,13 @@ tasks_per_node = 2
 launcher = native
 ```
 
+For GPU jobs and compute terminals, placement uses PCI locality and the node's
+effective CPU mask. When enough resources are free, the selected GPUs and
+distinct physical cores share one NUMA domain. Under contention the scheduler
+can use additional domains. An explicit CPU or NUMA mask constrains placement.
+On the Nodes page, hover over an accelerator model to see its reported PCI
+address, NUMA node and local logical CPUs.
+
 Resources are per node. XIRANG reserves every node before starting any rank and
 cancels the whole allocation if one member cannot prepare. `native` launches the
 same verified artifact for every rank. `openmpi`, `mpich`, and `intelmpi` are
@@ -401,6 +484,10 @@ See [`examples/multinode-native.xirang`](../../examples/multinode-native.xirang)
 a complete editable script.
 
 ### Multi-architecture native builds
+
+In **Builds**, use **File manager** to upload or organize source files. Use the folder picker in the recipe to select a source or output directory. Members can read the shared **Build** volume and publish to their own writable directory. Administrators can also publish to **Build**. Worker selectors and build history show the node display name when one is set.
+
+When the controller reads sources through a storage node, each source snapshot can contain up to 1 GiB of archive data and 32,768 entries. On legacy volumes, member builds use the same authenticated file channel and ownership records as the file manager. Only files and directories visible to the member are included. An administrator can use a verified local legacy mount directly.
 
 Build workers are ordinary enrolled Agents and are disabled unless an
 administrator enables `-build-enabled` with a dedicated `xirang-build` user
@@ -445,14 +532,30 @@ Disabling any assigned group blocks new submissions. Administrators can also
 choose to suspend queued jobs and terminate member login/terminal sessions as
 part of the disable operation.
 
-Open MPI and MPICH use the installed `xirang-mpi-adapter-*` safety shims. A
-shim advertises capability only when the corresponding absolute backend from
-`XIRANG_MPI_OPENMPI_BACKEND` or `XIRANG_MPI_MPICH_BACKEND` answers the exact
-`xirang-mpi-backend-v1` probe. The shim validates the private allocation
-manifest before dispatch. XIRANG does not treat the presence of `mpirun` as a
-certified distributed MPI environment.
+Use `launcher = openmpi` with Open MPI 4 and ORTE on every participating host.
+Register a compatible MPI executable and substitute its selector in this two-host example with two ranks per host and two threads per rank.
+
+```text
+application = solver
+cpu = 4
+memory = 2G
+nodes = 2
+tasks_per_node = 2
+launcher = openmpi
+env.OMP_NUM_THREADS = 2
+```
+
+Local ranks split the assigned CPU and GPU masks and may share resources if oversubscribed.
+Hosts need reciprocal verified IPv4 paths and temporary TCP connectivity.
+Mutual TLS with per-attempt credentials protects bootstrap arguments. The MPI runtime handles application traffic. Submit the application directly without nesting mpirun.
+The managed MPICH path requires a PMIx and CH4/UCX build. Some combinations log PMIx fence warnings. Check collective results for your application.
+Absolute site backends set in the Agent's `XIRANG_MPI_OPENMPI_BACKEND` or
+`XIRANG_MPI_MPICH_BACKEND` take precedence and must pass the `xirang-mpi-backend-v1` probe.
+Jobs cannot override these settings.
 
 ## Usage accounting
+
+Personal shared storage is metered across a user’s personal directories on each storage source. Every five minutes the controller records the observed size. The next successful sample closes the interval at the previous size; a missing owner or a gap longer than ten minutes starts a new baseline. Charges use GiB-days and the storage price in effect during the interval. Public Build files are excluded. The selected period and hourly bill show personal storage separately from job workspace storage. Historical periods preceding metering keep their original totals.
 
 The Usage accounting workspace shows the signed-in user's measured CPU time,
 sampled memory GiB-hours, allocated GPU device-hours, workspace activity, daily
@@ -461,6 +564,12 @@ effective-dated billing standard. Rate versions are immutable so later changes
 do not rewrite an earlier period. The controller stores cumulative Agent
 counters and daily aggregates in its transactional state database; it does not
 derive invoices from user-declared resource values.
+
+Batch workspace size is sampled on the first usage receipt, every 30 seconds, and at completion. An enforced group quota refreshes the size on every two-second receipt. Between measurements, accounting uses the last complete size.
+
+Batch counter deltas accrue at the UTC observation time of each receipt. Version 1.6.3 retains separate counters when a rate changes within an hour. Older hourly records use the rate at the start of their hour. Older counters available only as a daily total keep the UTC closing rate and appear under **Daily-only history**.
+
+The dashboard, hourly bill and monthly statement report each currency separately. API clients should read `costsByCurrency` for the original resource charges in millionths of each currency. Single-currency responses also populate the scalar cost and currency. A mixed response uses an empty scalar currency and zero scalar costs. If a period’s raw counters or monetary totals exceed their integer range, the API returns HTTP 422. Shorter date ranges remain queryable.
 
 The same data is available to scripts and administrators:
 
@@ -477,10 +586,12 @@ Regular users can view, follow, and cancel their own queued, running, and comple
 jobs. Administrators can inspect cluster-wide queues, quota use, and scheduling
 state.
 
+Users with `queues.manage` can open **Job scheduling → Advanced settings** to edit queue policies, quotas, reservations and elasticity budgets. Existing `/queues` bookmarks open the new `/jobs/advanced` page.
+
 ## Manage nodes
 
 Only administrators can change node roles, groups, compute priority, scheduling
-constraints, certificates, shared mounts, or use the browser terminal.
+constraints, certificates, or shared mounts.
 
 Enabling the **management** role starts an Agent-owned HTTPS panel relay on port
 `8899` of that node. The relay can reach only the controller recorded during
@@ -489,9 +600,35 @@ that relay. A node without the management role does not expose a Web service.
 The original controller's `8899` listener remains owned by `xirangd`, so its
 management role cannot be removed while that service is active.
 
-The browser terminal is deliberately a non-root operational shell and cannot use
-sudo. Host-level changes remain available through audited XIRANG actions; emergency
-host administration must use the site's separate operating-system access path.
+## Connect to a node terminal
+
+Users with `jobs.manage` permission (including user, operator and admin roles)
+can open **Terminal access**. Select a node and enter that node's SSH username
+and password in the login panel inside the terminal. Only the terminal is blocked
+while signing in; navigation, the node selector and page settings remain available. XIRANG uses the controller as the SSH client;
+the target SSH server determines the account's operating-system permissions.
+XIRANG accounts are separate from node accounts and do not create SSH accounts.
+
+Type directly in the terminal. Enter, Tab, arrow keys and Ctrl-C work as in an
+SSH client; the terminal resizes with the page. Run installed command-line tools,
+including `xirangctl`, with their normal authentication and task-submission options.
+The terminal does not inject a controller API credential into the shell.
+
+Switching nodes or leaving the page closes the current SSH connection. After a
+disconnection, enter credentials again; after dismissing the dialog, click the
+terminal or press Enter inside it to reopen login. Sessions expire after 10 minutes
+idle or 30 minutes total. Disabling an account/group with session termination
+also closes pending logins and connected shells. Passwords and terminal contents
+are not saved in XIRANG audit records; connection metadata and byte counts are.
+A disconnect does not cancel remote jobs intentionally detached from the shell.
+
+The controller verifies the node's SSH host key with `--terminal-known-hosts`
+(default: `<data-dir>/ssh/known_hosts`). An administrator must provision trusted
+host keys for the registered management address; unknown or changed keys are
+rejected before sending the password. Network paths are selected using the shared
+path policy, with the management address retained as the SSH host identity.
+Active connections are reassessed every 30 seconds; an observed path change
+requires a new login because SSH shells cannot be migrated without interruption.
 
 ## Set the refresh interval
 
@@ -503,3 +640,31 @@ network activity.
 
 Create and verify backups regularly, then keep copies on independent storage. See
 the [operations guide](OPERATIONS.md) for recovery, upgrade, and rollback.
+
+## Node display names
+
+Administrators can choose **Display name** from a node’s action menu. The saved
+name is used in node lists, topology, storage choices, builds and terminals; the
+Agent hostname and node ID remain unchanged. Search accepts either name. Clear
+the field to return to the hostname.
+
+## Signed system templates and build availability
+
+The controller signs versioned programs with a matching digest. Agents need the corresponding trusted build verification key. Administrator edits and deletions persist. Submit explicitly after loading a template.
+
+**New build** requires a ready build worker. On an enrolled compute Agent, enable
+`-build-enabled -build-cgroup-root=auto` and set `-build-workspace-root` to the
+controller’s shared build workspace after that shared space is mounted. Use the
+dedicated `xirang-build` account and installed toolchains; enabling a worker does
+not launch a build. The build page reports when no worker is ready.
+
+## Terminal files
+
+Open **Files** after connecting to a compute terminal to browse the compute account’s home and mounted volumes. The Shared storage page uses the same controls. Right-click a directory and choose **Download folder** to save its contents as a ZIP, including empty directories. The archive skips symbolic links and special files.
+
+- Click to select a file or folder. Double-click to open a folder or download a file. On a touchscreen, tap once to open. Use the path bar or the Back, Forward and Up buttons to navigate.
+- Right-click an item or choose **⋯** to copy, cut, paste, rename or delete. Drag an item onto a folder to move it. Hold Ctrl or Alt while dragging to copy. **Upload** accepts files and folders from your computer. You can also drop them into the list.
+- Large folders display entries as they arrive. Use the page arrows or filter by name across the folder. While a transfer is active, you can browse other folders or cancel the transfer.
+- In the file list, use the arrow keys to select an item, Enter to open, Shift+F10 for its menu, F2 to rename and Delete to request deletion. Ctrl+C, Ctrl+X and Ctrl+V copy, cut and paste. Ctrl+F focuses the current folder filter. On macOS, use Command for the Ctrl shortcuts.
+
+Compute accounts receive missing startup files during account synchronization, including `~/.profile` for login environment variables and `~/.bashrc` for interactive Bash settings. Add PATH entries to `~/.profile` and start a new login shell with `exec bash -l` to apply them.

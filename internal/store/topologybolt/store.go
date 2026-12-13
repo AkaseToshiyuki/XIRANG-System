@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sort"
 	"time"
 
 	"github.com/xirang-grid/xirang/internal/domain"
+	"github.com/xirang-grid/xirang/internal/networkhealth"
 	"github.com/xirang-grid/xirang/internal/topology"
 	"go.etcd.io/bbolt"
 )
@@ -68,10 +70,13 @@ func (store *Store) ApplyReport(ctx context.Context, report domain.NodeTopologyR
 			if err := json.Unmarshal(encoded, &previous); err != nil {
 				return err
 			}
-			if previous.ContentHash == report.ContentHash {
+			if report.ObservedAt.Before(previous.ObservedAt) || previous.ContentHash == report.ContentHash {
 				latest, err := latestSnapshot(transaction)
 				snapshot = latest
 				return err
+			}
+			if report.PartialProbeWindow {
+				report.PathProbes = mergeProbeWindow(previous.PathProbes, report)
 			}
 		}
 		encoded, err := json.Marshal(report)
@@ -81,8 +86,11 @@ func (store *Store) ApplyReport(ctx context.Context, report domain.NodeTopologyR
 		if err := reports.Put([]byte(report.NodeID), encoded); err != nil {
 			return err
 		}
-		allReports := make([]domain.NodeTopologyReport, 0, reports.Stats().KeyN+1)
-		if err := reports.ForEach(func(_, value []byte) error {
+		allReports := []domain.NodeTopologyReport{report}
+		if err := reports.ForEach(func(id, value []byte) error {
+			if string(id) == report.NodeID {
+				return nil
+			}
 			var item domain.NodeTopologyReport
 			if err := json.Unmarshal(value, &item); err != nil {
 				return err
@@ -109,16 +117,14 @@ func (store *Store) ApplyReport(ctx context.Context, report domain.NodeTopologyR
 		if err := transaction.Bucket(metadataBucket).Put(latestKey, key); err != nil {
 			return err
 		}
-		keyCount := snapshots.Stats().KeyN + 1
-		for keyCount > store.retention {
+		for version > uint64(store.retention) {
 			oldest, _ := snapshots.Cursor().First()
-			if oldest == nil {
+			if oldest == nil || binary.BigEndian.Uint64(oldest) > version-uint64(store.retention) {
 				break
 			}
 			if err := snapshots.Delete(oldest); err != nil {
 				return err
 			}
-			keyCount--
 		}
 		changed = true
 		return nil
@@ -171,4 +177,51 @@ func versionKey(version uint64) []byte {
 	key := make([]byte, 8)
 	binary.BigEndian.PutUint64(key, version)
 	return key
+}
+
+// Merge by the complete directed endpoint identity. A failed measurement
+// replaces success only for that pair. Unvisited pairs retain their own clock.
+func mergeProbeWindow(previous []domain.NetworkPathProbe, incoming domain.NodeTopologyReport) []domain.NetworkPathProbe {
+	type key struct{ target, localIF, localIP, remoteIF, remoteIP string }
+	identity := func(p domain.NetworkPathProbe) key {
+		return key{p.TargetNodeID, p.SourceInterface, p.SourceAddress, p.TargetInterface, p.TargetAddress}
+	}
+	positions := make(map[key]int, len(incoming.PathProbes)+len(previous))
+	invalid := make(map[string]bool, len(incoming.InvalidatedProbeTargetIDs))
+	for _, id := range incoming.InvalidatedProbeTargetIDs {
+		invalid[id] = true
+	}
+	cutoff := incoming.ReceivedAt.Add(-networkhealth.ProbeMaxAge)
+	out := make([]domain.NetworkPathProbe, 0, len(incoming.PathProbes))
+	add := func(p domain.NetworkPathProbe) {
+		if p.ObservedAt.Before(cutoff) {
+			return
+		}
+		k := identity(p)
+		if i, ok := positions[k]; ok {
+			old := out[i]
+			if p.ObservedAt.After(old.ObservedAt) || (p.ObservedAt.Equal(old.ObservedAt) && !p.Reachable) {
+				out[i] = p
+			}
+			return
+		}
+		positions[k] = len(out)
+		out = append(out, p)
+	}
+	for _, p := range incoming.PathProbes {
+		add(p)
+	}
+	for _, p := range previous {
+		if !invalid[p.TargetNodeID] {
+			add(p)
+		}
+	}
+	// Four full 30-second windows can overlap the 95-second lifetime.
+	// Bound retained state even if inventory refreshes cause extra windows.
+	const maxRetained = 4 * 4096
+	if len(out) > maxRetained {
+		sort.SliceStable(out, func(i, j int) bool { return out[i].ObservedAt.After(out[j].ObservedAt) })
+		out = out[:maxRetained]
+	}
+	return out
 }

@@ -12,6 +12,46 @@ import (
 	"go.etcd.io/bbolt"
 )
 
+// checkTokenSource follows the one-use token that authorized a console session.
+// Legacy sessions have the same timestamp as their token-login audit record.
+func checkTokenSource(tx *bbolt.Tx, token *domain.APIToken) error {
+	if !token.Interactive || token.AuthMethod != "api_token" {
+		return nil
+	}
+	if token.SourceTokenID == "" {
+		key := token.CreatedAt.UTC().Format(auditTimeLayout) + "_token_login_" + token.ID
+		var event domain.AuditEvent
+		if err := json.Unmarshal(tx.Bucket(auditBucket).Get([]byte(key)), &event); err != nil || event.TargetID != token.ID || event.Action != "access.token.logged_in" {
+			return identity.ErrUnauthorized
+		}
+		token.SourceTokenID = event.Details["sourceTokenId"]
+	}
+	var source domain.APIToken
+	data := tx.Bucket(apiTokensBucket).Get([]byte(token.SourceTokenID))
+	if len(data) == 0 || json.Unmarshal(data, &source) != nil || source.Interactive || source.RevokedAt != nil || source.LastUsedAt == nil || source.UserID != token.UserID || source.Subject != token.Subject || token.ExpiresAt.After(source.ExpiresAt) {
+		return identity.ErrUnauthorized
+	}
+	return nil
+}
+
+func (store *Store) GetAPIToken(ctx context.Context, id string) (domain.APIToken, error) {
+	var token domain.APIToken
+	if err := ctx.Err(); err != nil {
+		return token, err
+	}
+	err := store.database.View(func(tx *bbolt.Tx) error {
+		data := tx.Bucket(apiTokensBucket).Get([]byte(id))
+		if data == nil {
+			return identity.ErrNotFound
+		}
+		if err := json.Unmarshal(data, &token); err != nil {
+			return err
+		}
+		return checkTokenSource(tx, &token)
+	})
+	return token, err
+}
+
 func (store *Store) CreateAPIToken(ctx context.Context, token domain.APIToken, digest [sha256.Size]byte, audit domain.AuditEvent) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -21,6 +61,18 @@ func (store *Store) CreateAPIToken(ctx context.Context, token domain.APIToken, d
 		return err
 	}
 	return store.database.Update(func(tx *bbolt.Tx) error {
+		if err := checkTokenSource(tx, &token); err != nil {
+			return err
+		}
+		if token.UserID != "" {
+			owner, err := storedAccount(tx, token.UserID)
+			if err != nil {
+				return err
+			}
+			if owner.User.Status != domain.UserStatusActive || owner.User.CredentialGeneration != token.CredentialGeneration {
+				return identity.ErrUnauthorized
+			}
+		}
 		if tx.Bucket(apiTokensBucket).Get([]byte(token.ID)) != nil {
 			return identity.ErrConflict
 		}
@@ -92,6 +144,11 @@ func (store *Store) UpdateAPIToken(ctx context.Context, id string, update func(*
 		}
 		if err := update(&token); err != nil {
 			return err
+		}
+		if token.RevokedAt == nil {
+			if err := checkTokenSource(tx, &token); err != nil {
+				return err
+			}
 		}
 		encoded, err := json.Marshal(token)
 		if err != nil {

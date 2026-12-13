@@ -14,8 +14,10 @@ import (
 	"github.com/xirang-grid/xirang/internal/accounting"
 	"github.com/xirang-grid/xirang/internal/domain"
 	"github.com/xirang-grid/xirang/internal/enrollment"
+	"github.com/xirang-grid/xirang/internal/fleetrevision"
 	"github.com/xirang-grid/xirang/internal/identity"
 	"github.com/xirang-grid/xirang/internal/networkhealth"
+	"github.com/xirang-grid/xirang/internal/telemetry"
 	"github.com/xirang-grid/xirang/internal/topology"
 )
 
@@ -66,6 +68,15 @@ func registerAccountingRoutes(mux *http.ServeMux, manager AccountingManager, adm
 		}
 		return from, to, nil
 	}
+	mux.HandleFunc("GET /api/v1/accounting/me/bill", requireAuthenticated(adminToken, func(w http.ResponseWriter, r *http.Request) {
+		bill, err := manager.PersonalBill(r.Context(), r.URL.Query().Get("date"), principalIdentity(requestPrincipal(r)))
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, bill)
+	}))
 	mux.HandleFunc("GET /api/v1/accounting/summary", requireAuthenticated(adminToken, func(writer http.ResponseWriter, request *http.Request) {
 		from, to, err := dateRange(request)
 		if err != nil {
@@ -274,23 +285,25 @@ func registerAlertRoutes(mux *http.ServeMux, alerts AlertManager, adminToken str
 }
 
 func registerTopologyRoutes(mux *http.ServeMux, reader TopologyReader, telemetryReader TelemetryReader, adminToken string) {
+	latest := latestTopologyView(reader, telemetryReader)
 	mux.HandleFunc("GET /api/v1/topology", requireAuthenticated(adminToken, func(writer http.ResponseWriter, request *http.Request) {
 		versionText := request.URL.Query().Get("version")
-		var snapshot domain.TopologySnapshot
-		var err error
 		if versionText == "" {
-			snapshot, err = reader.LatestSnapshot(request.Context())
-			if err == nil && telemetryReader != nil {
-				snapshot = enrichTopologySnapshot(request.Context(), snapshot, telemetryReader)
-			}
-		} else {
-			version, parseErr := strconv.ParseUint(versionText, 10, 64)
-			if parseErr != nil || version == 0 {
-				writeError(writer, fmt.Errorf("%w: version must be a positive integer", enrollment.ErrInvalidRequest))
+			encoded, err := latest(request.Context())
+			if err != nil {
+				writeError(writer, err)
 				return
 			}
-			snapshot, err = reader.GetSnapshot(request.Context(), version)
+			writer.Header().Set("Content-Type", "application/json; charset=utf-8")
+			_, _ = writer.Write(encoded)
+			return
 		}
+		version, parseErr := strconv.ParseUint(versionText, 10, 64)
+		if parseErr != nil || version == 0 {
+			writeError(writer, fmt.Errorf("%w: version must be a positive integer", enrollment.ErrInvalidRequest))
+			return
+		}
+		snapshot, err := reader.GetSnapshot(request.Context(), version)
 		if err != nil {
 			writeError(writer, err)
 			return
@@ -311,17 +324,10 @@ func registerTopologyRoutes(mux *http.ServeMux, reader TopologyReader, telemetry
 		_, _ = io.WriteString(writer, ": connected\n\n")
 		flusher.Flush()
 		send := func() bool {
-			snapshot, err := reader.LatestSnapshot(request.Context())
+			encoded, err := latest(request.Context())
 			if errors.Is(err, topology.ErrNotFound) {
 				return true
 			}
-			if err != nil {
-				return false
-			}
-			if telemetryReader != nil {
-				snapshot = enrichTopologySnapshot(request.Context(), snapshot, telemetryReader)
-			}
-			encoded, err := json.Marshal(snapshot)
 			if err != nil {
 				return false
 			}
@@ -353,7 +359,41 @@ func enrichTopologySnapshot(ctx context.Context, snapshot domain.TopologySnapsho
 	return networkhealth.Enrich(ctx, snapshot, telemetryReader)
 }
 
+func fleetNodeIDs(request *http.Request) ([]string, error) {
+	ids := request.URL.Query()["node"]
+	if len(ids) == 0 || len(ids) > telemetry.FleetBatchSize {
+		return nil, enrollment.ErrInvalidRequest
+	}
+	for _, id := range ids {
+		if len(id) == 0 || len(id) > 256 {
+			return nil, enrollment.ErrInvalidRequest
+		}
+	}
+	return ids, nil
+}
+
 func registerTelemetryRoutes(mux *http.ServeMux, reader TelemetryReader, adminToken string) {
+	revisions := fleetrevision.From(reader)
+	observations, withInventory := fleetView{revisions: revisions}, fleetView{revisions: revisions}
+	mux.HandleFunc("GET /api/v1/telemetry/fleet", requireAuthenticated(adminToken, func(writer http.ResponseWriter, request *http.Request) {
+		inventory := request.URL.Query().Get("inventory")
+		if inventory != "" && inventory != "0" && inventory != "1" {
+			writeError(writer, enrollment.ErrInvalidRequest)
+			return
+		}
+		ids, err := fleetNodeIDs(request)
+		if err != nil {
+			writeError(writer, err)
+			return
+		}
+		view := &observations
+		if inventory == "1" {
+			view = &withInventory
+		}
+		view.serve(writer, request, ids, func(ctx context.Context, nodes []string) (any, error) {
+			return telemetry.ReadFleet(ctx, reader, nodes, inventory == "1")
+		})
+	}))
 	mux.HandleFunc("GET /api/v1/nodes/{id}/inventory", requireAuthenticated(adminToken, func(writer http.ResponseWriter, request *http.Request) {
 		inventory, err := reader.GetInventory(request.Context(), request.PathValue("id"))
 		if err != nil {

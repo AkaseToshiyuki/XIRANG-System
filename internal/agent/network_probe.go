@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/xirang-grid/xirang/internal/networkhealth"
 	"net/netip"
 	"os/exec"
 	"regexp"
@@ -14,6 +13,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/xirang-grid/xirang/internal/networkhealth"
 )
 
 const (
@@ -36,16 +37,17 @@ type NetworkProbeTarget struct {
 }
 
 type PathProbeObservation struct {
-	TargetNodeID             string `json:"targetNodeId"`
-	SourceInterface          string `json:"sourceInterface"`
-	SourceAddress            string `json:"sourceAddress"`
-	TargetInterface          string `json:"targetInterface"`
-	TargetAddress            string `json:"targetAddress"`
-	SourceSpeedBitsPerSecond uint64 `json:"sourceSpeedBitsPerSecond,omitempty"`
-	TargetSpeedBitsPerSecond uint64 `json:"targetSpeedBitsPerSecond,omitempty"`
-	LatencyMicros            int64  `json:"latencyMicros,omitempty"`
-	Reachable                bool   `json:"reachable"`
-	Failure                  string `json:"failure,omitempty"`
+	ObservedAt               time.Time `json:"observedAt,omitempty"`
+	TargetNodeID             string    `json:"targetNodeId"`
+	SourceInterface          string    `json:"sourceInterface"`
+	SourceAddress            string    `json:"sourceAddress"`
+	TargetInterface          string    `json:"targetInterface"`
+	TargetAddress            string    `json:"targetAddress"`
+	SourceSpeedBitsPerSecond uint64    `json:"sourceSpeedBitsPerSecond,omitempty"`
+	TargetSpeedBitsPerSecond uint64    `json:"targetSpeedBitsPerSecond,omitempty"`
+	LatencyMicros            int64     `json:"latencyMicros,omitempty"`
+	Reachable                bool      `json:"reachable"`
+	Failure                  string    `json:"failure,omitempty"`
 }
 
 type networkProbePair struct {
@@ -152,6 +154,7 @@ func collectNetworkPathProbesWindow(ctx context.Context, localInterfaces []Netwo
 				latency, err := sampleNetworkProbe(probeContext, pair.local, pair.remote, probe)
 				cancel()
 				result := PathProbeObservation{
+					ObservedAt:      time.Now().UTC(),
 					TargetNodeID:    pair.target.NodeID,
 					SourceInterface: pair.source.Name, SourceAddress: pair.local.String(),
 					TargetInterface: pair.target.InterfaceName, TargetAddress: pair.remote.String(),
@@ -213,7 +216,12 @@ func sampleNetworkProbe(ctx context.Context, source, target netip.Addr, probe pi
 		return 0, lastErr
 	}
 	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
-	return latencies[len(latencies)/2], nil
+	middle := len(latencies) / 2
+	if len(latencies)%2 == 0 {
+		lower, upper := latencies[middle-1], latencies[middle]
+		return lower + (upper-lower)/2, nil
+	}
+	return latencies[middle], nil
 }
 
 func probeAddress(raw string) (netip.Addr, bool) {
@@ -263,4 +271,25 @@ func pathProbeSortKey(probe PathProbeObservation) string {
 		probe.TargetNodeID, probe.SourceInterface, probe.SourceAddress,
 		probe.TargetInterface, probe.TargetAddress,
 	}, "\x00")
+}
+
+// Only peers whose previous endpoint disappeared or changed speed need their
+// prior probes withdrawn. Adding targets does not invalidate existing evidence.
+func invalidatedProbeTargets(old, current []NetworkProbeTarget) []string {
+	present := make(map[NetworkProbeTarget]bool, len(current))
+	for _, target := range current {
+		present[target] = true
+	}
+	invalid := make(map[string]bool)
+	for _, target := range old {
+		if !present[target] {
+			invalid[target.NodeID] = true
+		}
+	}
+	ids := make([]string, 0, len(invalid))
+	for id := range invalid {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
 }

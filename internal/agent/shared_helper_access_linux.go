@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/xirang-grid/xirang/internal/domain"
 	"golang.org/x/sys/unix"
 )
 
@@ -14,6 +15,9 @@ import (
 // Agent. A permitted file action is not authority to choose an arbitrary host
 // root such as /etc or the Agent's credential directory.
 func requireExportedSharedRoot(id, path string) error {
+	if id == domain.BuildSpaceID {
+		return verifyBuildSource(id, path)
+	}
 	contents, err := readManagedSharedExport(id, path)
 	if err != nil {
 		return err
@@ -111,4 +115,26 @@ func dropFileQuotaBypass() error {
 		return fmt.Errorf("cannot enforce filesystem quota for shared file operation: %w", err)
 	}
 	return nil
+}
+
+// VerifiedLocalBuildMount allows a controller to reuse an existing legacy
+// mount for an administrator's source snapshot. It neither mounts nor probes
+// the network and requires the same managed identity as the host helpers.
+func VerifiedLocalBuildMount(id, source, target string) bool {
+	if id == domain.BuildSpaceID || !safeMountID(id) || !safeMountPath(source) || !safeMountPath(target) {
+		return false
+	}
+	if source == target && requireExportedSharedRoot(id, source) == nil {
+		return true
+	}
+	config, err := os.ReadFile("/etc/fstab")
+	if err != nil {
+		return false
+	}
+	expected, err := ownedFSTabSource(config, id, target)
+	if err != nil || !strings.HasSuffix(expected, ":"+source) {
+		return false
+	}
+	mount, found, err := readAgentMount(target)
+	return err == nil && found && (mount.kind == "nfs" || mount.kind == "nfs4") && mount.source == expected
 }

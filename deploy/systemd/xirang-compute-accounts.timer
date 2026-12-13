@@ -1,0 +1,8 @@
+[Unit]
+Description=Reconcile XIRANG compute accounts on enrolled nodes
+PartOf=xirang-agent.service
+
+[Timer]
+OnActiveSec=2s
+OnUnitInactiveSec=30s
+AccuracySec=2s

@@ -2,7 +2,9 @@ package jobtemplate
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -17,8 +19,9 @@ import (
 
 type builtinDefinition struct {
 	name, description, artifact, architecture, body string
+	sha256                                          string
 	// legacyName and legacyDescription are the Simplified Chinese strings these
-	// templates shipped with up to 1.8.15-dev. They were written into every
+	// templates shipped with in earlier installations. They were written into every
 	// cluster's database on first start, so the console rendered them verbatim
 	// in both languages -- a Chinese description under an English heading. The
 	// text is kept here so relabelLegacyBuiltins can recognise an untouched row
@@ -29,10 +32,11 @@ type builtinDefinition struct {
 var builtinDefinitions = []builtinDefinition{
 	{
 		name: "CPU pi calculation", artifact: "cpu-pi", architecture: "amd64",
+		sha256:            "93815477115076e34fda2b992da61e98e886dd14e1aba99f29a44c2329d2bd55",
 		description:       "Runs the Leibniz series across 4 parallel AWK processes and checks the value of pi. Adjust the last two arg lines to change the process count and the iterations per process.",
 		legacyName:        "CPU 圆周率计算",
 		legacyDescription: "使用 4 个并行 AWK 计算进程执行 Leibniz 级数并校验圆周率结果；可修改最后两个 arg 调整进程数和每进程迭代次数。",
-		body: `project = cpu-validation
+		body: `project = parallel-pi
 queue = default
 priority = 0
 attempts = 1
@@ -41,34 +45,6 @@ memory = 256M
 timeout = 10m
 arg = 4
 arg = 2500000`,
-	},
-	{
-		name: "CUDA smoke test", artifact: "cuda-smoke", architecture: "amd64",
-		description:       "Claims one NVIDIA GPU, then compiles and runs a CUDA vector addition with nvcc to check device enumeration, memory transfer and the kernel result.",
-		legacyName:        "CUDA 基础测试",
-		legacyDescription: "申请 1 张 NVIDIA GPU，使用 nvcc 编译并运行 CUDA 向量加法，同时验证设备枚举、内存传输和核函数结果。",
-		body: `project = cuda-validation
-queue = default
-priority = 10
-attempts = 1
-cpu = 2
-memory = 1G
-device.nvidia.com/gpu = 1
-timeout = 10m
-env.PATH = /usr/local/cuda/bin:/usr/bin:/bin`,
-	},
-	{
-		name: "ARM64 node acceptance", artifact: "arm64-acceptance", architecture: "arm64",
-		description:       "Schedules only onto ARM64 nodes and checks the architecture, kernel, CPU count, instruction set, memory, integer arithmetic and whether the job working directory is writable.",
-		legacyName:        "ARM64 节点验收",
-		legacyDescription: "仅调度到 ARM64 节点，检查架构、内核、CPU 数量、指令集、内存、整数计算和任务工作目录写入能力。",
-		body: `project = arm64-validation
-queue = default
-priority = 5
-attempts = 1
-cpu = 2
-memory = 512M
-timeout = 5m`,
 	},
 }
 
@@ -79,15 +55,27 @@ timeout = 5m`,
 // The legacy relabel runs ahead of the marker check, because a cluster that
 // seeded the Chinese-named built-ins has that marker in place and would
 // otherwise keep them forever.
-func EnsureBuiltins(ctx context.Context, service *Service, markerPath, artifactRoot string) error {
+func EnsureBuiltins(ctx context.Context, service *Service, markerPath, artifactRoot string, signingKeyPaths ...string) error {
 	if service == nil || !filepath.IsAbs(markerPath) || !filepath.IsAbs(artifactRoot) {
 		return ErrInvalid
+	}
+	var signingKey ed25519.PrivateKey
+	if len(signingKeyPaths) > 0 {
+		raw, err := os.ReadFile(signingKeyPaths[0])
+		if err != nil {
+			return err
+		}
+		key, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(raw)))
+		if err != nil || len(key) != ed25519.PrivateKeySize {
+			return errors.New("invalid built-in artifact signing key")
+		}
+		signingKey = ed25519.PrivateKey(key)
 	}
 	if err := relabelLegacyBuiltins(ctx, service); err != nil {
 		return err
 	}
 	if _, err := os.Stat(markerPath); err == nil {
-		return nil
+		return signLegacyBuiltinTemplates(ctx, service, artifactRoot, signingKey)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -104,13 +92,16 @@ func EnsureBuiltins(ctx context.Context, service *Service, markerPath, artifactR
 		if names[strings.ToLower(definition.name)] {
 			continue
 		}
-		script, err := renderBuiltinScript(artifactRoot, definition)
+		script, err := renderSignedBuiltinScript(artifactRoot, definition, signingKey)
 		if err != nil {
 			return err
 		}
 		if _, err := service.Create(ctx, definition.name, definition.description, script, actor); err != nil {
 			return err
 		}
+	}
+	if err := signLegacyBuiltinTemplates(ctx, service, artifactRoot, signingKey); err != nil {
+		return err
 	}
 	return writeBuiltinMarker(markerPath)
 }
@@ -174,6 +165,71 @@ architecture = %s
 entrypoint = %s
 %s
 `, artifactURL, digest, definition.architecture, definition.artifact, definition.body), nil
+}
+
+// Only the reviewed versioned artifacts can receive the cluster signing key.
+// A file substituted on shared storage is never silently trusted on restart.
+func renderSignedBuiltinScript(root string, definition builtinDefinition, key ed25519.PrivateKey) (string, error) {
+	script, err := renderBuiltinScript(root, definition)
+	if err != nil || len(key) == 0 {
+		return script, err
+	}
+	if !strings.Contains(script, "\nsha256 = "+definition.sha256+"\n") {
+		return "", fmt.Errorf("built-in artifact %s differs from the shipped checksum", definition.artifact)
+	}
+	digest, err := hex.DecodeString(definition.sha256)
+	if err != nil {
+		return "", err
+	}
+	signature := base64.StdEncoding.EncodeToString(ed25519.Sign(key, digest))
+	return strings.Replace(script, "\narchitecture = ", "\nsignature = "+signature+"\narchitecture = ", 1), nil
+}
+
+// Upgrade only untouched system scripts. Administrator edits/deletions remain
+// authoritative; validate every replacement before updating any stored row.
+func signLegacyBuiltinTemplates(ctx context.Context, service *Service, root string, key ed25519.PrivateKey) error {
+	if len(key) == 0 {
+		return nil
+	}
+	templates, err := service.List(ctx)
+	if err != nil {
+		return err
+	}
+	type replacement struct {
+		template domain.JobTemplate
+		script   string
+	}
+	var updates []replacement
+	for _, template := range templates {
+		if template.CreatedBy != "xirang-system" {
+			continue
+		}
+		for _, definition := range builtinDefinitions {
+			if template.Name != definition.name || template.Description != definition.description || strings.Contains(template.Script, "\nsignature = ") {
+				continue
+			}
+			unsigned, err := renderBuiltinScript(root, definition)
+			if err != nil {
+				return err
+			}
+			signed, err := renderSignedBuiltinScript(root, definition, key)
+			if err != nil {
+				return err
+			}
+			if strings.TrimSpace(unsigned) != strings.TrimSpace(template.Script) {
+				continue
+			}
+			updates = append(updates, replacement{template, signed})
+		}
+	}
+	actor := domain.Principal{Subject: "xirang-system", DisplayName: "XIRANG", Role: "admin", AuthMethod: "system"}
+	for _, update := range updates {
+		t := update.template
+		if _, err := service.Update(ctx, t.ID, t.Revision, t.Name, t.Description, update.script, actor); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func sha256File(path string) (string, error) {

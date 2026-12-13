@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"strconv"
+	"strings"
 
 	xirangv1 "github.com/xirang-grid/xirang/gen/xirang/v1"
 	"github.com/xirang-grid/xirang/internal/domain"
@@ -23,6 +24,23 @@ func (runner AgentRunner) Run(ctx context.Context, node domain.Node, args ...str
 	}
 	operation := &xirangv1.SharedMountOperation{}
 	switch args[0] {
+	case "owner-export-clients", "build-export-clients":
+		if len(args) < 3 {
+			return nil, ErrInvalid
+		}
+		operation.SpaceId = args[1]
+		if args[0] == "build-export-clients" {
+			operation.Action, operation.SourcePath = xirangv1.SharedMountOperation_ACTION_BUILD_EXPORT_CLIENTS, args[2]
+		} else {
+			operation.Action, operation.OwnerGeneration = xirangv1.SharedMountOperation_ACTION_OWNER_EXPORT_CLIENTS, args[2]
+		}
+		for _, value := range args[3:] {
+			if addr, ok := strings.CutPrefix(value, "keep="); ok {
+				operation.RetainedClientAddresses = append(operation.RetainedClientAddresses, addr)
+			} else {
+				operation.AuthorizedClientAddresses = append(operation.AuthorizedClientAddresses, value)
+			}
+		}
 	case "repath":
 		if len(args) != 7 {
 			return nil, ErrInvalid
@@ -30,7 +48,7 @@ func (runner AgentRunner) Run(ctx context.Context, node domain.Node, args ...str
 		operation.Action = xirangv1.SharedMountOperation_ACTION_REPATH
 		operation.SpaceId, operation.SourceHost, operation.SourcePath, operation.MountPath, operation.ClientAddress, operation.ClientInterface = args[1], args[2], args[3], args[4], args[5], args[6]
 	case "quota-set":
-		if len(args) != 4 {
+		if len(args) != 4 && (len(args) != 6 || args[4] != "owner-local") {
 			return nil, ErrInvalid
 		}
 		limit, err := strconv.ParseUint(args[3], 10, 64)
@@ -39,6 +57,9 @@ func (runner AgentRunner) Run(ctx context.Context, node domain.Node, args ...str
 		}
 		operation.Action = xirangv1.SharedMountOperation_ACTION_QUOTA_SET
 		operation.SpaceId, operation.SourcePath, operation.QuotaBytes = args[1], args[2], limit
+		if len(args) == 6 {
+			operation.OwnerGeneration = args[5]
+		}
 	case "prepare", "export", "unexport":
 		if len(args) != 3 {
 			return nil, ErrInvalid
@@ -66,7 +87,7 @@ func (runner AgentRunner) Run(ctx context.Context, node domain.Node, args ...str
 }
 
 func (runner AgentRunner) RunStream(ctx context.Context, node domain.Node, input io.Reader, output io.Writer, args ...string) error {
-	if len(args) == 0 || (args[0] != "file-read" && args[0] != "file-write") {
+	if len(args) == 0 || (args[0] != "file-read" && args[0] != "file-write" && args[0] != "file-list") {
 		return ErrInvalid
 	}
 	return runner.Files.RunStream(ctx, node, input, output, args...)

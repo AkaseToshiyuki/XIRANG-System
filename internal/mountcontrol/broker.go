@@ -26,6 +26,7 @@ type pending struct {
 	nodeID string
 	result chan *xirangv1.SharedMountResult
 }
+
 type Broker struct {
 	transport Transport
 	mu        sync.Mutex
@@ -51,8 +52,17 @@ func (broker *Broker) Run(ctx context.Context, node domain.Node, operation *xira
 	if operation.Action == xirangv1.SharedMountOperation_ACTION_REPATH && !slices.Contains(node.Capabilities, PathCapability) {
 		return errors.New("target Agent has not enabled shared-path-selection-v1")
 	}
-	if operation.Action == xirangv1.SharedMountOperation_ACTION_QUOTA_SET && !slices.Contains(node.Capabilities, QuotaCapability) {
-		return errors.New("source Agent has not enabled shared-project-quota-v1; upgrade the source Agent")
+	if operation.Action == xirangv1.SharedMountOperation_ACTION_OWNER_EXPORT_CLIENTS && !slices.Contains(node.Capabilities, OwnerExportCapability) {
+		return errors.New("source Agent does not support owner export client reconciliation")
+	}
+	if operation.Action == xirangv1.SharedMountOperation_ACTION_BUILD_EXPORT_CLIENTS && !slices.Contains(node.Capabilities, BuildExportCapability) {
+		return errors.New("source Agent does not support Build export client reconciliation")
+	}
+	if operation.Action == xirangv1.SharedMountOperation_ACTION_QUOTA_SET {
+		capability := QuotaOperationCapability(operation)
+		if !slices.Contains(node.Capabilities, capability) {
+			return fmt.Errorf("source Agent has not enabled %s; upgrade the source Agent", capability)
+		}
 	}
 	operation = proto.Clone(operation).(*xirangv1.SharedMountOperation)
 	// The Agent and host helper validate expiry against their own clocks.
@@ -133,6 +143,9 @@ func (broker *Broker) Run(ctx context.Context, node domain.Node, operation *xira
 		return fmt.Errorf("shared mount result unavailable; outcome unknown: %w", ctx.Err())
 	case result := <-p.result:
 		if !result.Success {
+			if operation.Action == xirangv1.SharedMountOperation_ACTION_REPATH && result.Message == ErrRepathDeferred.Error() {
+				return ErrRepathDeferred
+			}
 			return fmt.Errorf("shared mount operation failed: %s", result.Message)
 		}
 		return nil

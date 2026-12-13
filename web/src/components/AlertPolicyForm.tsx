@@ -2,6 +2,10 @@ import { FormEvent, useEffect, useState } from "react";
 import { getAlertDeliveries, getAlertPolicy, updateAlertPolicy } from "../api/client";
 import type { AlertPolicy, AlertWebhookStatus } from "../api/contracts";
 import { usePreferences } from "../app/preferences";
+import { alertKindLabel } from "../lib/alerts";
+import { localDateTime } from "../lib/format";
+
+const kinds: AlertPolicy["kinds"] = ["interface_health", "job_storage", "group_storage", "node_storage"];
 
 export function AlertPolicyForm({ token }: { token: string }) {
   const { t } = usePreferences();
@@ -32,10 +36,6 @@ export function AlertPolicyForm({ token }: { token: string }) {
     finally { setBusy(false); }
   }
 
-  const kinds: Array<[AlertPolicy["kinds"][number], string]> = [
-    ["interface_health", t("网络接口", "Network interface")], ["job_storage", t("作业存储", "Job storage")],
-    ["group_storage", t("用户组配额", "Group quota")], ["node_storage", t("节点空间", "Node storage")],
-  ];
   return <form className="panel alert-policy-form" aria-label={t("告警策略", "Alert policy")} onSubmit={save}>
     <h2>{t("告警与通知策略", "Alert and notification policy")}</h2>
     {draft && <fieldset disabled={busy} className="policy-fields">
@@ -48,17 +48,11 @@ export function AlertPolicyForm({ token }: { token: string }) {
       </div>
       <label className="policy-choice"><input type="checkbox" checked={draft.routeEnabled} onChange={(e) => setDraft({ ...draft, routeEnabled: e.target.checked })} />{t("向已配置的 Webhook 路由通知", "Route notifications to the configured webhook")}</label>
       <p className="branding-help">{webhook.enabled ? t(`当前目的地：${webhook.destination}`, `Current destination: ${webhook.destination}`) : t("尚未配置通知目的地。", "No notification destination configured.")}</p>
-      <fieldset className="policy-kinds"><legend>{t("允许通知的类型", "Routed condition types")}</legend><div>{kinds.map(([kind, label]) => <label className="policy-choice" key={kind}><input type="checkbox" checked={draft.kinds.includes(kind)} onChange={(e) => setDraft({ ...draft, kinds: e.target.checked ? [...draft.kinds, kind] : draft.kinds.filter((value) => value !== kind) })} />{label}</label>)}</div></fieldset>
+      <fieldset className="policy-kinds"><legend>{t("允许通知的类型", "Routed condition types")}</legend><div>{kinds.map((kind) => <label className="policy-choice" key={kind}><input type="checkbox" checked={draft.kinds.includes(kind)} onChange={(e) => setDraft({ ...draft, kinds: e.target.checked ? [...draft.kinds, kind] : draft.kinds.filter((value) => value !== kind) })} />{alertKindLabel(kind, t)}</label>)}</div></fieldset>
       <label className="job-field"><span>{t("静默至（本地时间，最长 30 天）", "Silence until (local time, up to 30 days)")}</span><input type="datetime-local" value={localDateTime(draft.silenceUntil)} onChange={(e) => setDraft({ ...draft, silenceUntil: e.target.value ? new Date(e.target.value).toISOString() : undefined })} /></label>
     </fieldset>}
     {error && <p className="form-error" role="alert">{error}</p>}
     {notice && <p className="form-notice" role="status">{notice}</p>}
     <div className="branding-actions"><button className="primary-button" type="submit" disabled={busy || !draft}>{t("保存告警策略", "Save alert policy")}</button><button className="text-button" type="button" disabled={busy} onClick={() => void reload()}>{t("重新载入告警策略", "Reload alert policy")}</button></div>
   </form>;
-}
-
-function localDateTime(value?: string): string {
-  if (!value) return "";
-  const date = new Date(value);
-  return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
 }

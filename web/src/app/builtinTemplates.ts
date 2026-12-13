@@ -14,8 +14,7 @@ import type { JobTemplate } from "../api/contracts";
 //
 // `en` is the description builtins.go publishes. It is here so an administrator
 // who rewrites a built-in's description keeps their text instead of having the
-// shipped translation put back over it. scripts/audit-builtin-templates.mjs
-// fails the build if either language drifts from the Go definitions.
+// shipped translation put back over it.
 type BuiltinTemplate = { en: string; zh: { name: string; description: string } };
 
 const BUILTIN_TEMPLATES: Record<string, BuiltinTemplate> = {
@@ -24,20 +23,6 @@ const BUILTIN_TEMPLATES: Record<string, BuiltinTemplate> = {
     zh: {
       name: "CPU 圆周率计算",
       description: "使用 4 个并行 AWK 计算进程执行 Leibniz 级数并校验圆周率结果；可修改最后两个 arg 调整进程数和每进程迭代次数。",
-    },
-  },
-  "CUDA smoke test": {
-    en: "Claims one NVIDIA GPU, then compiles and runs a CUDA vector addition with nvcc to check device enumeration, memory transfer and the kernel result.",
-    zh: {
-      name: "CUDA 基础测试",
-      description: "申请 1 张 NVIDIA GPU，使用 nvcc 编译并运行 CUDA 向量加法，同时验证设备枚举、内存传输和核函数结果。",
-    },
-  },
-  "ARM64 node acceptance": {
-    en: "Schedules only onto ARM64 nodes and checks the architecture, kernel, CPU count, instruction set, memory, integer arithmetic and whether the job working directory is writable.",
-    zh: {
-      name: "ARM64 节点验收",
-      description: "仅调度到 ARM64 节点，检查架构、内核、CPU 数量、指令集、内存、整数计算和任务工作目录写入能力。",
     },
   },
 };

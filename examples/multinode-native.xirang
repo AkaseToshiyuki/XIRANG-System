@@ -10,6 +10,8 @@ architecture = amd64
 entrypoint = spmd-worker
 cpu = 2
 memory = 2G
+# Optional minimum inter-node bandwidth in Mbit/s.
+# min_network_mbps = 1000
 nodes = 2
 tasks_per_node = 2
 launcher = native

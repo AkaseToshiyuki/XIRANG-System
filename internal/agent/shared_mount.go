@@ -56,6 +56,10 @@ func newSharedMountManager(ctx context.Context, run mountExecution) *sharedMount
 }
 
 func (manager *sharedMountManager) Start(operation *xirangv1.SharedMountOperation) (bool, string) {
+	return manager.start(operation, false)
+}
+
+func (manager *sharedMountManager) start(operation *xirangv1.SharedMountOperation, verifyOnly bool) (bool, string) {
 	if manager == nil || manager.run == nil {
 		return false, "shared mount control is disabled"
 	}
@@ -96,13 +100,17 @@ func (manager *sharedMountManager) Start(operation *xirangv1.SharedMountOperatio
 	record := &mountRecord{operation: proto.Clone(operation).(*xirangv1.SharedMountOperation)}
 	manager.records[operation.OperationId] = record
 	manager.busy = true
-	manager.repath = operation.Action == xirangv1.SharedMountOperation_ACTION_REPATH
+	manager.repath = !verifyOnly && operation.Action == xirangv1.SharedMountOperation_ACTION_REPATH
 	go func() {
 		ctx, cancel := context.WithDeadline(manager.ctx, record.operation.ExpiresAt.AsTime())
 		defer cancel()
 		err := ctx.Err()
 		if err == nil {
-			err = manager.run(ctx, record.operation, args)
+			if verifyOnly {
+				err = confirmBusySharedPath(ctx, record.operation, args, manager.run)
+			} else {
+				err = manager.run(ctx, record.operation, args)
+			}
 		}
 		if err == nil {
 			err = ctx.Err()
@@ -159,7 +167,7 @@ func configuredMountExecution() (mountExecution, error) {
 		var previous hostMount
 		if operation.Action == xirangv1.SharedMountOperation_ACTION_REPATH {
 			var err error
-			previous, _, err = readHostMount(operation.MountPath)
+			previous, _, err = readAgentMount(operation.MountPath)
 			if err != nil {
 				return err
 			}
@@ -184,7 +192,18 @@ func configuredMountExecution() (mountExecution, error) {
 		if err != nil {
 			return fmt.Errorf("host mount unit failed: %w: %s", err, output.String())
 		}
+		if args[0] == "recover-mount" {
+			return nil // caller verifies propagation without mutating the busy Agent namespace
+		}
 		if operation.Action == xirangv1.SharedMountOperation_ACTION_REPATH {
+			desired := nfsSource(operation.SourceHost, operation.SourcePath)
+			visible, present, err := readAgentMount(operation.MountPath)
+			if err != nil {
+				return err
+			}
+			if present && visible.source == desired && (visible.kind == "nfs" || visible.kind == "nfs4") {
+				return nil // The verified host mount has already propagated.
+			}
 			// A systemd sandbox can retain its own mount after the host changed.
 			// Update this idle Agent's view without writing its protected fstab.
 			run := func(name string, args ...string) error {
@@ -201,7 +220,7 @@ func configuredMountExecution() (mountExecution, error) {
 				}
 				return nil
 			}
-			return switchNFSMount(operation.MountPath, previous.source, nfsSource(operation.SourceHost, operation.SourcePath), readHostMount, run)
+			return switchNFSMount(operation.MountPath, previous.source, desired, managedNFSOptions(operation.MountPath), readHostMount, run)
 		}
 		return nil
 	}, nil
@@ -324,7 +343,7 @@ func validateHostMountRequest(args []string, now time.Time) error {
 		return errors.New("host mount operation expired or invalid")
 	}
 	switch args[1] {
-	case "prepare", "export", "unexport", "mount", "repath", "unmount", "quota-set":
+	case "prepare", "export", "unexport", "mount", "repath", "recover-mount", "unmount", "quota-set", "owner-export-clients", "build-export-clients":
 		return nil
 	default:
 		return errors.New("unsupported host mount operation")

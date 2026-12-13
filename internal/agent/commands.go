@@ -7,9 +7,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
 	"time"
 
 	xirangv1 "github.com/xirang-grid/xirang/gen/xirang/v1"
+	"github.com/xirang-grid/xirang/internal/domain"
+	"github.com/xirang-grid/xirang/internal/interactive"
+	"github.com/xirang-grid/xirang/internal/nodepower"
 )
 
 const (
@@ -18,6 +22,7 @@ const (
 )
 
 type commandState struct {
+	MaintenanceDrained         bool                        `json:"maintenanceDrained,omitempty"`
 	Mode                       string                      `json:"mode"`
 	ManagementPanelEnabled     bool                        `json:"managementPanelEnabled,omitempty"`
 	Acknowledgements           []commandAcknowledgment     `json:"acknowledgements"`
@@ -37,6 +42,8 @@ type pendingCertificateRotation struct {
 }
 
 type commandHandlers struct {
+	powerNodeID          string
+	power                func(context.Context, *xirangv1.ControlMessage) (bool, string)
 	setBMCIdentify       func(context.Context, *xirangv1.SetBMCIdentify) (bool, string)
 	executor             *NativeExecutor
 	currentIdentity      func() string
@@ -45,8 +52,13 @@ type commandHandlers struct {
 	setNetworkTargets    func([]*xirangv1.NetworkProbeTarget) (bool, string)
 	setManagementPanel   func(bool) (bool, string)
 	terminal             *TerminalManager
+	interactive          *interactive.NodeManager
 	nativeBuild          *NativeBuildManager
 	mounts               *sharedMountManager
+}
+
+func (h commandHandlers) busyForMaintenance() bool {
+	return h.nativeBuild.cancelForMaintenance() || h.executor != nil && h.executor.RunningCount() > 0 || h.interactive.RunningCount() > 0
 }
 
 func loadCommandState(directory string) (commandState, error) {
@@ -89,14 +101,30 @@ func applyControlCommandWithHandlers(ctx context.Context, directory string, stat
 	if message == nil || message.MessageId == "" {
 		return state, nil, errors.New("control command message ID is required")
 	}
-	if !terminalCommand(message) && message.GetSharedMountOperation() == nil {
+	if message.GetNodePower() != nil {
+		reason := ""
+		if handlers.power == nil {
+			reason = "unsupported"
+		} else if !nodepower.ValidCommand(handlers.powerNodeID, message, time.Now()) {
+			reason = "expired"
+		}
+		if reason != "" {
+			return state, &xirangv1.CommandAcknowledgement{CommandMessageId: message.MessageId, Reason: reason}, nil
+		}
+	}
+	if !terminalCommand(message) && !interactiveCommand(message) && message.GetSharedMountOperation() == nil {
 		for _, recorded := range state.Acknowledgements {
 			if recorded.MessageID == message.MessageId {
 				return state, &xirangv1.CommandAcknowledgement{CommandMessageId: recorded.MessageID, Accepted: recorded.Accepted, Reason: recorded.Reason}, nil
 			}
 		}
 	}
-	if handlers.mounts.changingPath() && (message.GetRunAssignment() != nil || message.GetRunNativeBuild() != nil || message.GetOpenTerminal() != nil) {
+	// The drain acknowledgement fences late dispatches, including after an Agent restart.
+	// Stop, release, metering and administrative SSH remain available.
+	if state.MaintenanceDrained && (message.GetRunAssignment() != nil || message.GetRunNativeBuild() != nil || message.GetStartInteractive() != nil || message.GetResizeInteractive() != nil || message.GetGrantInteractive() != nil) {
+		return state, &xirangv1.CommandAcknowledgement{CommandMessageId: message.MessageId, Reason: "cluster is in maintenance mode"}, nil
+	}
+	if handlers.mounts.changingPath() && startsWork(message) {
 		return state, &xirangv1.CommandAcknowledgement{CommandMessageId: message.MessageId, Reason: "shared network path is changing; retry after reconciliation"}, nil
 	}
 	if startsWork(message) {
@@ -108,15 +136,32 @@ func applyControlCommandWithHandlers(ctx context.Context, directory string, stat
 		accepted, reason := applyTerminalCommand(message, handlers.terminal)
 		return state, &xirangv1.CommandAcknowledgement{CommandMessageId: message.MessageId, Accepted: accepted, Reason: reason}, nil
 	}
+	if interactiveCommand(message) {
+		var err error
+		if handlers.interactive == nil {
+			err = interactive.ErrUnavailable
+		} else if start := message.GetStartInteractive(); start != nil {
+			err = handlers.interactive.Start(ctx, start)
+		} else if resize := message.GetResizeInteractive(); resize != nil {
+			err = handlers.interactive.Resize(ctx, resize)
+		} else if stop := message.GetStopInteractive(); stop != nil {
+			err = handlers.interactive.Stop(ctx, stop)
+		} else {
+			err = handlers.interactive.Grant(ctx, message.GetGrantInteractive())
+		}
+		ack := &xirangv1.CommandAcknowledgement{CommandMessageId: message.MessageId, Accepted: err == nil}
+		if err != nil {
+			ack.Reason = err.Error()
+		}
+		return state, ack, nil
+	}
 	if operation := message.GetSharedMountOperation(); operation != nil {
 		if operation.OperationId != message.MessageId {
 			return state, &xirangv1.CommandAcknowledgement{CommandMessageId: message.MessageId, Reason: "mount operation ID must match command ID"}, nil
 		}
-		if operation.Action == xirangv1.SharedMountOperation_ACTION_REPATH &&
-			(handlers.executor != nil && handlers.executor.RunningCount() > 0 || handlers.nativeBuild.runningCount() > 0 || handlers.terminal.runningCount() > 0) {
-			return state, &xirangv1.CommandAcknowledgement{CommandMessageId: message.MessageId, Reason: "shared path change deferred until tasks, builds and terminals are idle"}, nil
-		}
-		accepted, reason := handlers.mounts.Start(operation)
+		verifyOnly := operation.Action == xirangv1.SharedMountOperation_ACTION_REPATH &&
+			(handlers.executor != nil && handlers.executor.RunningCount() > 0 || handlers.nativeBuild.runningCount() > 0 || handlers.terminal.runningCount() > 0 || handlers.interactive.RunningCount() > 0)
+		accepted, reason := handlers.mounts.start(operation, verifyOnly)
 		return state, &xirangv1.CommandAcknowledgement{CommandMessageId: message.MessageId, Accepted: accepted, Reason: reason}, nil
 	}
 	acknowledgement := commandAcknowledgment{MessageID: message.MessageId}
@@ -124,8 +169,12 @@ func applyControlCommandWithHandlers(ctx context.Context, directory string, stat
 	var managementPanelRollback *bool
 	if command := message.GetSetNodeMode(); command != nil {
 		mode, ok := nodeModeText(command.Mode)
-		if ok {
+		verifyIdle := ok && mode == "draining" && domain.MaintenanceCommandRevision(message.MessageId) != 0
+		if verifyIdle && handlers.busyForMaintenance() {
+			acknowledgement.Reason = "waiting for workloads to stop"
+		} else if ok {
 			updated.Mode = mode
+			updated.MaintenanceDrained = verifyIdle
 			acknowledgement.Accepted = true
 		} else {
 			acknowledgement.Reason = "unsupported node mode"
@@ -152,6 +201,8 @@ func applyControlCommandWithHandlers(ctx context.Context, directory string, stat
 		}
 	} else if command := message.GetUpdateNetworkProbeTargets(); command != nil && handlers.setNetworkTargets != nil {
 		acknowledgement.Accepted, acknowledgement.Reason = handlers.setNetworkTargets(command.Targets)
+	} else if message.GetNodePower() != nil && handlers.power != nil {
+		acknowledgement.Accepted, acknowledgement.Reason = handlers.power(ctx, message)
 	} else if command := message.GetSetBmcIdentify(); command != nil && handlers.setBMCIdentify != nil {
 		acknowledgement.Accepted, acknowledgement.Reason = handlers.setBMCIdentify(ctx, command)
 	} else if command := message.GetSetManagementPanel(); command != nil && handlers.setManagementPanel != nil {
@@ -190,6 +241,10 @@ func applyControlCommandWithHandlers(ctx context.Context, directory string, stat
 
 func terminalCommand(message *xirangv1.ControlMessage) bool {
 	return message.GetOpenTerminal() != nil || message.GetTerminalInput() != nil || message.GetResizeTerminal() != nil || message.GetCloseTerminal() != nil
+}
+
+func interactiveCommand(message *xirangv1.ControlMessage) bool {
+	return message.GetStartInteractive() != nil || message.GetStopInteractive() != nil || message.GetGrantInteractive() != nil || message.GetResizeInteractive() != nil
 }
 
 func applyTerminalCommand(message *xirangv1.ControlMessage, manager *TerminalManager) (bool, string) {

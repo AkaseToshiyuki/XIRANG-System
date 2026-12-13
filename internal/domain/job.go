@@ -18,6 +18,8 @@ const (
 )
 
 type Placement struct {
+	BatchCandidates      []string          `json:"batchCandidates,omitempty"`
+	PreferredNodeID      string            `json:"preferredNodeId,omitempty"`
 	RequiredNodeID       string            `json:"requiredNodeId,omitempty"`
 	RequiredArchitecture string            `json:"requiredArchitecture,omitempty"`
 	RequiredLabels       map[string]string `json:"requiredLabels,omitempty"`
@@ -70,6 +72,12 @@ func (spec ParallelSpec) Effective() ParallelSpec {
 		spec.Launcher = "native"
 	}
 	return spec
+}
+
+// RequiresAllocation covers single-host MPI and multi-process native jobs too.
+func (spec ParallelSpec) RequiresAllocation() bool {
+	p := spec.Effective()
+	return p.Nodes > 1 || p.TasksPerNode > 1 || p.Launcher != "native"
 }
 
 func (spec ParallelSpec) WorldSize() int32 {
@@ -131,6 +139,8 @@ type TaskGroup struct {
 }
 
 type Allocation struct {
+	// Ephemeral bootstrap credential, never part of job JSON, history or logs.
+	LaunchKey             []byte             `json:"-"`
 	ID                    string             `json:"id"`
 	Attempt               uint32             `json:"attempt"`
 	State                 AllocationState    `json:"state"`
@@ -193,46 +203,60 @@ type JobBlockReason struct {
 	ObservedAt time.Time         `json:"observedAt"`
 }
 
+// QueueAuthority records the submission credential ceiling independently of the
+// job owner, who may have different privileges from a delegated token.
+type QueueAuthority struct {
+	AuthMethod string    `json:"authMethod,omitempty"`
+	ExpiresAt  time.Time `json:"expiresAt,omitzero"`
+	AccountID  string    `json:"accountId,omitempty"`
+	Admin      bool      `json:"admin,omitempty"`
+	TokenID    string    `json:"tokenId,omitempty"`
+}
+
 type Job struct {
-	ID                      string          `json:"id"`
-	OwnerID                 string          `json:"ownerId"`
-	OwnerName               string          `json:"ownerName,omitempty"`
-	GroupID                 string          `json:"groupId,omitempty"`
-	PolicyGroupIDs          []string        `json:"policyGroupIds,omitempty"`
-	SuspendedPolicyGroupIDs []string        `json:"suspendedPolicyGroupIds,omitempty"`
-	StorageQuotaBytes       int64           `json:"storageQuotaBytes,omitempty"`
-	ArrayID                 string          `json:"arrayId,omitempty"`
-	ArrayIndex              int32           `json:"arrayIndex,omitempty"`
-	ArraySize               int32           `json:"arraySize,omitempty"`
-	Dependencies            []JobDependency `json:"dependencies,omitempty"`
-	ProjectID               string          `json:"projectId"`
-	Queue                   string          `json:"queue"`
-	Priority                int32           `json:"priority"`
-	Status                  JobStatus       `json:"status"`
-	Task                    TaskSpec        `json:"task"`
-	MaxAttempts             int32           `json:"maxAttempts"`
-	Attempt                 uint32          `json:"attempt"`
-	AssignmentID            string          `json:"assignmentId,omitempty"`
-	NodeID                  string          `json:"nodeId,omitempty"`
-	Allocation              *Allocation     `json:"allocation,omitempty"`
-	ExitCode                int32           `json:"exitCode,omitempty"`
-	Reason                  string          `json:"reason,omitempty"`
-	BlockReason             *JobBlockReason `json:"blockReason,omitempty"`
-	StdoutTail              string          `json:"stdoutTail,omitempty"`
-	StderrTail              string          `json:"stderrTail,omitempty"`
-	LogsTruncated           bool            `json:"logsTruncated,omitempty"`
-	LogsObservedAt          *time.Time      `json:"logsObservedAt,omitempty"`
-	Usage                   JobUsage        `json:"usage"`
-	UsageCheckpoint         JobUsage        `json:"usageCheckpoint,omitempty"`
-	CancelGracePeriod       time.Duration   `json:"cancelGracePeriod,omitempty"`
-	PreemptedByJobID        string          `json:"preemptedByJobId,omitempty"`
-	PreemptionCount         uint32          `json:"preemptionCount,omitempty"`
-	PreemptionNodeID        string          `json:"preemptionNodeId,omitempty"`
-	PreemptionVictims       []string        `json:"preemptionVictims,omitempty"`
-	CreatedAt               time.Time       `json:"createdAt"`
-	UpdatedAt               time.Time       `json:"updatedAt"`
-	StartedAt               *time.Time      `json:"startedAt,omitempty"`
-	FinishedAt              *time.Time      `json:"finishedAt,omitempty"`
+	BatchConcurrency        int32                  `json:"batchConcurrency,omitempty"`
+	QueueAuthority          *QueueAuthority        `json:"queueAuthority,omitempty"`
+	ID                      string                 `json:"id"`
+	Kind                    string                 `json:"kind,omitempty"`
+	Interactive             *InteractiveAllocation `json:"interactive,omitempty"`
+	OwnerID                 string                 `json:"ownerId"`
+	OwnerName               string                 `json:"ownerName,omitempty"`
+	GroupID                 string                 `json:"groupId,omitempty"`
+	PolicyGroupIDs          []string               `json:"policyGroupIds,omitempty"`
+	SuspendedPolicyGroupIDs []string               `json:"suspendedPolicyGroupIds,omitempty"`
+	StorageQuotaBytes       int64                  `json:"storageQuotaBytes,omitempty"`
+	ArrayID                 string                 `json:"arrayId,omitempty"`
+	ArrayIndex              int32                  `json:"arrayIndex,omitempty"`
+	ArraySize               int32                  `json:"arraySize,omitempty"`
+	Dependencies            []JobDependency        `json:"dependencies,omitempty"`
+	ProjectID               string                 `json:"projectId"`
+	Queue                   string                 `json:"queue"`
+	Priority                int32                  `json:"priority"`
+	Status                  JobStatus              `json:"status"`
+	Task                    TaskSpec               `json:"task"`
+	MaxAttempts             int32                  `json:"maxAttempts"`
+	Attempt                 uint32                 `json:"attempt"`
+	AssignmentID            string                 `json:"assignmentId,omitempty"`
+	NodeID                  string                 `json:"nodeId,omitempty"`
+	Allocation              *Allocation            `json:"allocation,omitempty"`
+	ExitCode                int32                  `json:"exitCode,omitempty"`
+	Reason                  string                 `json:"reason,omitempty"`
+	BlockReason             *JobBlockReason        `json:"blockReason,omitempty"`
+	StdoutTail              string                 `json:"stdoutTail,omitempty"`
+	StderrTail              string                 `json:"stderrTail,omitempty"`
+	LogsTruncated           bool                   `json:"logsTruncated,omitempty"`
+	LogsObservedAt          *time.Time             `json:"logsObservedAt,omitempty"`
+	Usage                   JobUsage               `json:"usage"`
+	UsageCheckpoint         JobUsage               `json:"usageCheckpoint,omitempty"`
+	CancelGracePeriod       time.Duration          `json:"cancelGracePeriod,omitempty"`
+	PreemptedByJobID        string                 `json:"preemptedByJobId,omitempty"`
+	PreemptionCount         uint32                 `json:"preemptionCount,omitempty"`
+	PreemptionNodeID        string                 `json:"preemptionNodeId,omitempty"`
+	PreemptionVictims       []string               `json:"preemptionVictims,omitempty"`
+	CreatedAt               time.Time              `json:"createdAt"`
+	UpdatedAt               time.Time              `json:"updatedAt"`
+	StartedAt               *time.Time             `json:"startedAt,omitempty"`
+	FinishedAt              *time.Time             `json:"finishedAt,omitempty"`
 }
 
 type JobUsage struct {
@@ -249,4 +273,9 @@ type JobUsage struct {
 
 func (s JobStatus) Terminal() bool {
 	return s == JobStatusSucceeded || s == JobStatusFailed || s == JobStatusCanceled
+}
+
+// IsUnassignedSuspension identifies paused queue entries that hold no reservation.
+func (job Job) IsUnassignedSuspension() bool {
+	return job.Status == JobStatusSuspended && job.AssignmentID == "" && job.NodeID == "" && job.Allocation == nil
 }

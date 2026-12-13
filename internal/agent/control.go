@@ -11,13 +11,19 @@ import (
 	"net"
 	"net/url"
 	"os/exec"
+
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
 	xirangv1 "github.com/xirang-grid/xirang/gen/xirang/v1"
+	"github.com/xirang-grid/xirang/internal/cpuplacement"
+	"github.com/xirang-grid/xirang/internal/domain"
 	"github.com/xirang-grid/xirang/internal/hosthealth"
+	"github.com/xirang-grid/xirang/internal/interactive"
 	"github.com/xirang-grid/xirang/internal/mountcontrol"
+	"github.com/xirang-grid/xirang/internal/nodepower"
 	"github.com/xirang-grid/xirang/pkg/version"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/connectivity"
@@ -65,10 +71,13 @@ type ControlLoopConfig struct {
 	ArtifactTrustKeys  []ed25519.PublicKey
 	NativeBuild        NativeBuildConfig
 	TerminalUser       string
+	AutoInteractive    bool
+	ManagedInteractive bool
 	SharedMountControl bool
 	mountExecution     mountExecution
 	terminalIdentity   *terminalIdentity
 	healthWorker       *healthWorker
+	interactiveManager *interactive.NodeManager
 }
 
 func DefaultControlAddress(state State) (string, error) {
@@ -80,6 +89,13 @@ func DefaultControlAddress(state State) (string, error) {
 }
 
 func RunControlLoop(ctx context.Context, state State, config ControlLoopConfig) error {
+	if config.ManagedInteractive {
+		manager, err := interactive.OpenNodeManager(ctx, state.NodeID)
+		if err != nil {
+			return fmt.Errorf("configure managed interactive execution: %w", err)
+		}
+		config.interactiveManager = manager
+	}
 	if config.SharedMountControl {
 		run, err := configuredMountExecution()
 		if err != nil {
@@ -164,7 +180,7 @@ func RunControlLoop(ctx context.Context, state State, config ControlLoopConfig) 
 	}
 	workerContext, stopWorker := context.WithCancel(ctx)
 	workerDone := make(chan struct{})
-	config.healthWorker = &healthWorker{collector: configuredHostHealth(), outbox: outbox, updates: make(chan struct{}, 1)}
+	config.healthWorker = &healthWorker{collector: configuredHostHealth(config.StateDirectory), outbox: outbox, updates: make(chan struct{}, 1)}
 	go func() {
 		defer close(workerDone)
 		config.healthWorker.run(workerContext, time.Minute, func(message string) { emitControlEvent(config, message) })
@@ -178,6 +194,32 @@ func RunControlLoop(ctx context.Context, state State, config ControlLoopConfig) 
 		}
 		if currentState.NodeID != state.NodeID {
 			return errors.New("agent node identity changed while the event outbox was open")
+		}
+		if config.AutoInteractive && config.interactiveManager == nil {
+			manager, openErr := interactive.OpenNodeManager(ctx, state.NodeID)
+			if openErr == nil {
+				config.interactiveManager = manager
+			} else {
+				emitControlEvent(config, fmt.Sprintf("compute terminal pending: %v", openErr))
+			}
+		}
+		reserved, err := domain.ParseCPUSet(config.interactiveManager.ExclusiveCPUSet())
+		if err != nil {
+			return fmt.Errorf("invalid reserved CPU pool: %w", err)
+		}
+		var batchRoot string
+		if manager := executor.cgroups; manager != nil {
+			manager.mu.Lock()
+			manager.reservedCPUs = reserved
+			manager.idleBatchGPUs = config.interactiveManager.IdleBatchGPUs
+			manager.mu.Unlock()
+			batchRoot = manager.root
+		}
+		if buildManager != nil {
+			buildManager.runner.SetReservedCPUs(reserved)
+		}
+		if err := cpuplacement.RegisterAgentPools(reserved, batchRoot, config.NativeBuild.CgroupRoot); err != nil {
+			return fmt.Errorf("configure CPU placement pools: %w", err)
 		}
 		connected, err := runControlSession(ctx, currentState, config, executor, flowCollector, buildManager, managementPanel)
 		if ctx.Err() != nil {
@@ -310,10 +352,10 @@ func runControlSession(ctx context.Context, state State, config ControlLoopConfi
 	if err != nil {
 		return false, err
 	}
-	healthCollector := configuredHostHealth()
+	healthCollector := configuredHostHealth(config.StateDirectory)
 	capabilities := []string{
-		hosthealth.Capability,
-		"heartbeat-v1", "node-mode-v1", "native-executor-v1", "certificate-rotation-v1",
+		hosthealth.Capability, hosthealth.OptionalSourceCapability,
+		"heartbeat-v1", "node-mode-v1", domain.CPUPlacementCapability, domain.MaintenanceDrainCapability, "native-executor-v1", "certificate-rotation-v1",
 		inventorySnapshotCapability, resourceObservationCapability, interfaceHealthCapability, topologyObservationCapability,
 		assignmentLogCapability, deviceInventoryCapability, telemetryIntervalCapability, networkPathProbeCapability,
 		gangAssignmentCapability, mpiLaunchCapability, managementPanelCapability,
@@ -322,13 +364,23 @@ func runControlSession(ctx context.Context, state State, config ControlLoopConfi
 		capabilities = append(capabilities, hosthealth.OutboxCapability)
 	}
 	if config.mountExecution != nil {
-		capabilities = append(capabilities, mountcontrol.Capability, mountcontrol.QuotaCapability, mountcontrol.PathCapability)
+		capabilities = append(capabilities, mountcontrol.Capability, mountcontrol.QuotaCapability, mountcontrol.ScopedQuotaCapability, mountcontrol.PathCapability, mountcontrol.OwnerExportCapability, mountcontrol.BuildExportCapability)
+	}
+	powerAvailable := hostPowerAvailable()
+	if powerAvailable {
+		capabilities = append(capabilities, nodepower.Capability)
 	}
 	if healthCollector.identify {
 		capabilities = append(capabilities, hosthealth.IdentifyCapability)
 	}
 	if config.terminalIdentity != nil {
 		capabilities = append(capabilities, agentPTYCapability)
+	}
+	if config.interactiveManager != nil {
+		capabilities = append(capabilities, domain.InteractiveCapability, domain.InteractiveResourcesCapability, domain.InteractiveFilesCapability, domain.InteractiveMultiCapability, domain.InteractiveSettlementCapability)
+	}
+	if len(version.Commit) == 40 {
+		capabilities = append(capabilities, "native-build-v1/"+version.Commit)
 	}
 	capabilities = append(capabilities, detectedMPILauncherCapabilities()...)
 	if buildManager != nil {
@@ -347,6 +399,9 @@ func runControlSession(ctx context.Context, state State, config ControlLoopConfi
 		capabilities = append(capabilities, deviceExecutorCapability)
 		for _, resource := range executor.DeviceResources() {
 			capabilities = append(capabilities, deviceExecutorCapability+"/"+resource)
+			if domain.IsComputeGPUResource(resource) && config.interactiveManager != nil && !containsCapability(capabilities, domain.BatchGPUPoolCapability) {
+				capabilities = append(capabilities, domain.BatchGPUPoolCapability)
+			}
 		}
 	}
 	if err := stream.Send(&xirangv1.AgentMessage{
@@ -429,7 +484,7 @@ func runControlSession(ctx context.Context, state State, config ControlLoopConfi
 			return true, fmt.Errorf("control plane returned invalid network probe targets: %w", err)
 		}
 	}
-	sendTopology := func(force bool, probes []PathProbeObservation) error {
+	sendTopology := func(force bool, probes []PathProbeObservation, partial bool, invalidated []string) error {
 		observation, err := CollectTopology(streamContext)
 		if err != nil {
 			emitControlEvent(config, fmt.Sprintf("topology collection failed: %v", err))
@@ -440,9 +495,12 @@ func runControlSession(ctx context.Context, state State, config ControlLoopConfi
 		if !force && haveTopologyDigest && digest == topologyDigest {
 			return nil
 		}
+		wire := topologySnapshot(observation)
+		wire.PartialProbeWindow = partial
+		wire.InvalidatedProbeTargetIds = invalidated
 		if err := stream.Send(&xirangv1.AgentMessage{
 			MessageId: agentMessageID(), SentAt: timestamppb.Now(),
-			Payload: &xirangv1.AgentMessage_Topology{Topology: topologySnapshot(observation)},
+			Payload: &xirangv1.AgentMessage_Topology{Topology: wire},
 		}); err != nil {
 			return err
 		}
@@ -501,7 +559,7 @@ func runControlSession(ctx context.Context, state State, config ControlLoopConfi
 			if stopProbes != nil {
 				stopProbes()
 			}
-			if err := sendTopology(true, nil); err != nil {
+			if err := sendTopology(true, nil, false, nil); err != nil {
 				return err
 			}
 			startNetworkProbes()
@@ -518,7 +576,7 @@ func runControlSession(ctx context.Context, state State, config ControlLoopConfi
 		// Publish the inexpensive kernel topology immediately, then probe all
 		// address pairs in the background so a large or unreachable network
 		// cannot delay heartbeats, telemetry, or control commands.
-		if err := sendTopology(true, nil); err != nil {
+		if err := sendTopology(true, nil, false, nil); err != nil {
 			return true, err
 		}
 		startNetworkProbes()
@@ -567,6 +625,8 @@ func runControlSession(ctx context.Context, state State, config ControlLoopConfi
 	var pendingHealth *pendingHealthBatch
 	var healthTicks <-chan time.Time
 	if durableHealth {
+		config.healthWorker.durableStream.Store(true)
+		defer config.healthWorker.durableStream.Store(false)
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
 		healthTicks = ticker.C
@@ -592,6 +652,19 @@ func runControlSession(ctx context.Context, state State, config ControlLoopConfi
 		pendingHealth = batch
 		return stream.Send(&xirangv1.AgentMessage{MessageId: agentMessageID(), SentAt: timestamppb.Now(), Payload: &xirangv1.AgentMessage_HostEvents{HostEvents: batch.message}})
 	}
+	optionalSources := containsCapability(accepted.NegotiatedCapabilities, hosthealth.OptionalSourceCapability)
+	sendHealth := func(report *xirangv1.HostHealthReport) error {
+		// A worker snapshot is cloned, and a legacy collector transfers ownership.
+		// Older controllers reject the entire snapshot on an unknown source status.
+		if !optionalSources {
+			for _, source := range report.Sources {
+				if source.Status == "not_applicable" {
+					source.Status = "disabled"
+				}
+			}
+		}
+		return stream.Send(&xirangv1.AgentMessage{MessageId: agentMessageID(), SentAt: timestamppb.Now(), Payload: &xirangv1.AgentMessage_HostHealth{HostHealth: report}})
+	}
 	sendHealthSnapshot := func() error {
 		if config.healthWorker == nil || !containsCapability(accepted.NegotiatedCapabilities, hosthealth.Capability) {
 			return nil
@@ -600,7 +673,7 @@ func runControlSession(ctx context.Context, state State, config ControlLoopConfi
 		if report == nil {
 			return nil
 		}
-		return stream.Send(&xirangv1.AgentMessage{MessageId: agentMessageID(), SentAt: timestamppb.Now(), Payload: &xirangv1.AgentMessage_HostHealth{HostHealth: report}})
+		return sendHealth(report)
 	}
 	var terminalEvents <-chan *xirangv1.TerminalEvent
 	var mountResults <-chan *xirangv1.SharedMountResult
@@ -654,13 +727,19 @@ func runControlSession(ctx context.Context, state State, config ControlLoopConfi
 		telemetryTicks = telemetryTicker.C
 	}
 	var sequence uint64
+	var lastPlacementSample time.Time
 	sendHeartbeat := func() error {
 		sequence++
 		panelEnabled, panelStatus := managementPanel.State()
+		var placement *xirangv1.CPUPlacementObservation
+		if containsCapability(accepted.NegotiatedCapabilities, domain.CPUPlacementCapability) && time.Since(lastPlacementSample) >= 10*time.Second {
+			placement = observeCPUPlacement(config, executor)
+			lastPlacementSample = time.Now()
+		}
 		return stream.Send(&xirangv1.AgentMessage{
 			MessageId: agentMessageID(), SentAt: timestamppb.Now(),
 			Payload: &xirangv1.AgentMessage_Heartbeat{Heartbeat: &xirangv1.Heartbeat{
-				Sequence: sequence, Mode: commandStateMode(commands), RunningAssignments: executor.RunningCount(),
+				Sequence: sequence, Mode: commandStateMode(commands), RunningAssignments: executor.RunningCount(), CpuPlacement: placement,
 				ManagementPanelEnabled: panelEnabled, ManagementPanelStatus: panelStatus,
 			}},
 		})
@@ -691,6 +770,7 @@ func runControlSession(ctx context.Context, state State, config ControlLoopConfi
 				CpuTemperatureC:   observation.CPUTemperatureC, GpuTemperatureC: observation.GPUTemperatureC,
 				CpuTemperatureAvailable:  observation.CPUTemperatureAvailable,
 				CpuTemperatureSource:     observation.CPUTemperatureSource,
+				CpuSensorTemperatures:    observation.CPUSensorTemperatures,
 				CpuTemperatureConfidence: observation.CPUTemperatureConfidence,
 				GpuUtilizationPercent:    observation.GPUUtilization,
 				GpuUtilizationAvailable:  observation.GPUUtilizationAvailable,
@@ -700,6 +780,7 @@ func runControlSession(ctx context.Context, state State, config ControlLoopConfi
 		})
 	}
 	handlers := commandHandlers{
+		interactive:     config.interactiveManager,
 		mounts:          mounts,
 		setBMCIdentify:  healthCollector.identifyCommand,
 		executor:        executor,
@@ -730,6 +811,15 @@ func runControlSession(ctx context.Context, state State, config ControlLoopConfi
 			if validationErr != nil {
 				return false, validationErr.Error()
 			}
+			if slices.Equal(probeTargets, updated) {
+				return true, ""
+			}
+			lost := invalidatedProbeTargets(probeTargets, updated)
+			if len(lost) > 0 {
+				if err := sendTopology(true, nil, true, lost); err != nil {
+					return false, "could not invalidate network probe targets"
+				}
+			}
 			probeTargets = updated
 			probeGeneration++
 			if stopProbes != nil {
@@ -742,7 +832,91 @@ func runControlSession(ctx context.Context, state State, config ControlLoopConfi
 		},
 		setManagementPanel: managementPanel.SetEnabled,
 	}
+	if powerAvailable && containsCapability(accepted.NegotiatedCapabilities, nodepower.Capability) {
+		handlers.powerNodeID = state.NodeID
+		handlers.power = func(ctx context.Context, message *xirangv1.ControlMessage) (bool, string) {
+			return schedulePower(ctx, config.StateDirectory, state.NodeID, message, runPowerCommand)
+		}
+	}
+
 	var pathCommands pathCommandQueue
+	var interactiveTicks <-chan time.Time
+	type interactivePending struct {
+		sequence uint64
+		sentAt   time.Time
+	}
+	interactiveSent := map[string]interactivePending{}
+	var lastInteractiveReadError time.Time
+	var lastInteractiveInventory time.Time
+	if config.interactiveManager != nil && containsCapability(accepted.NegotiatedCapabilities, domain.InteractiveCapability) {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		interactiveTicks = ticker.C
+	}
+	sendInteractiveUsage := func() error {
+		if interactiveTicks == nil {
+			return nil
+		}
+		if containsCapability(accepted.NegotiatedCapabilities, domain.InteractiveResourcesCapability) && time.Since(lastInteractiveInventory) >= 30*time.Second {
+			if err := config.interactiveManager.RecoverWorkspaceMeters(ctx); err != nil {
+				emitControlEvent(config, "workspace meter recovery unavailable: "+err.Error())
+			}
+			resourceInventory, inventoryErr := config.interactiveManager.ResourceInventory()
+			if inventoryErr == nil {
+				var gpuErr error
+				var managedBatch func(string, string) bool
+				if containsCapability(accepted.NegotiatedCapabilities, domain.BatchGPUPoolCapability) {
+					managedBatch = executor.cgroups.ownsGPUContext
+				}
+				resourceInventory.GPUs, gpuErr = config.interactiveManager.SchedulableGPUs(ctx, resourceInventory.GPUs, managedBatch)
+				if gpuErr != nil {
+					emitControlEvent(config, "interactive GPU availability unknown: "+gpuErr.Error())
+				}
+				if err := stream.Send(&xirangv1.AgentMessage{MessageId: agentMessageID(), SentAt: timestamppb.Now(), Payload: &xirangv1.AgentMessage_InteractiveResources{InteractiveResources: interactive.InventoryProto(resourceInventory)}}); err != nil {
+					return err
+				}
+			} else {
+				emitControlEvent(config, "interactive resource inventory unavailable: "+inventoryErr.Error())
+			}
+			lastInteractiveInventory = time.Now()
+		}
+		records, err := config.interactiveManager.PendingUsage()
+		if err != nil {
+			// A damaged allocation retains its reservation and needs repair, but
+			// must not prevent healthy allocations or node control from advancing.
+			if time.Since(lastInteractiveReadError) >= 30*time.Second {
+				emitControlEvent(config, fmt.Sprintf("interactive accounting read failed: %v", err))
+				lastInteractiveReadError = time.Now()
+			}
+		}
+		for _, record := range records {
+			if previous, ok := interactiveSent[record.AllocationID]; ok && previous.sequence == record.Sequence && time.Since(previous.sentAt) < 3*time.Second {
+				continue
+			}
+			if err := stream.Send(&xirangv1.AgentMessage{MessageId: agentMessageID(), SentAt: timestamppb.Now(), Payload: &xirangv1.AgentMessage_InteractiveUsage{InteractiveUsage: interactive.UsageProto(record)}}); err != nil {
+				return err
+			}
+			interactiveSent[record.AllocationID] = interactivePending{sequence: record.Sequence, sentAt: time.Now()}
+		}
+		if containsCapability(accepted.NegotiatedCapabilities, domain.InteractiveResourcesCapability) {
+			workspaces, workspaceErr := config.interactiveManager.PendingWorkspaceUsage()
+			if workspaceErr != nil && time.Since(lastInteractiveReadError) >= 30*time.Second {
+				emitControlEvent(config, "workspace accounting read failed: "+workspaceErr.Error())
+				lastInteractiveReadError = time.Now()
+			}
+			for _, record := range workspaces {
+				key := record.Usage.AllocationId
+				if previous, ok := interactiveSent[key]; ok && previous.sequence == record.Usage.Sequence && time.Since(previous.sentAt) < 3*time.Second {
+					continue
+				}
+				if err := stream.Send(&xirangv1.AgentMessage{MessageId: agentMessageID(), SentAt: timestamppb.Now(), Payload: &xirangv1.AgentMessage_WorkspaceUsage{WorkspaceUsage: record}}); err != nil {
+					return err
+				}
+				interactiveSent[key] = interactivePending{sequence: record.Usage.Sequence, sentAt: time.Now()}
+			}
+		}
+		return nil
+	}
 	acknowledgeCommand := func(message *xirangv1.ControlMessage) error {
 		var ack *xirangv1.CommandAcknowledgement
 		var commandErr error
@@ -760,6 +934,7 @@ func runControlSession(ctx context.Context, state State, config ControlLoopConfi
 		emitControlEvent(config, event)
 		return nil
 	}
+	var nextComputeCheck time.Time
 	for {
 		select {
 		case <-ctx.Done():
@@ -775,6 +950,34 @@ func runControlSession(ctx context.Context, state State, config ControlLoopConfi
 			message := incoming.message
 			if message.MessageId == "" || message.SentAt == nil {
 				return true, errors.New("control command requires an ID and timestamp")
+			}
+			if committed := message.GetWorkspaceUsageCommitted(); committed != nil {
+				if interactiveTicks == nil || !containsCapability(accepted.NegotiatedCapabilities, domain.InteractiveResourcesCapability) {
+					return true, errors.New("workspace acknowledgement not negotiated")
+				}
+				if err := config.interactiveManager.AcknowledgeWorkspaceUsage(committed); err != nil {
+					return true, err
+				}
+				delete(interactiveSent, committed.AllocationId)
+				if err := sendInteractiveUsage(); err != nil {
+					return true, err
+				}
+				continue
+			}
+			if committed := message.GetInteractiveUsageCommitted(); committed != nil {
+				if interactiveTicks == nil {
+					return true, errors.New("interactive usage acknowledgement was not negotiated")
+				}
+				if err := config.interactiveManager.AcknowledgeUsage(committed); err != nil {
+					return true, err
+				}
+				if pending, ok := interactiveSent[committed.AllocationId]; ok && pending.sequence <= committed.Sequence {
+					delete(interactiveSent, committed.AllocationId)
+				}
+				if err := sendInteractiveUsage(); err != nil {
+					return true, err
+				}
+				continue
 			}
 			if committed := message.GetHostEventsCommitted(); committed != nil {
 				if !durableHealth {
@@ -803,6 +1006,10 @@ func runControlSession(ctx context.Context, state State, config ControlLoopConfi
 			}); err != nil {
 				return true, err
 			}
+		case <-interactiveTicks:
+			if err := sendInteractiveUsage(); err != nil {
+				return true, err
+			}
 		case snapshot := <-assignmentUsage:
 			if err := stream.Send(&xirangv1.AgentMessage{
 				MessageId: agentMessageID(), SentAt: timestamppb.Now(),
@@ -826,7 +1033,7 @@ func runControlSession(ctx context.Context, state State, config ControlLoopConfi
 				healthReports = nil
 				continue
 			}
-			if err := stream.Send(&xirangv1.AgentMessage{MessageId: agentMessageID(), SentAt: timestamppb.Now(), Payload: &xirangv1.AgentMessage_HostHealth{HostHealth: report}}); err != nil {
+			if err := sendHealth(report); err != nil {
 				return true, err
 			}
 		case event := <-terminalEvents:
@@ -851,6 +1058,12 @@ func runControlSession(ctx context.Context, state State, config ControlLoopConfi
 				return true, err
 			}
 		case <-heartbeatTicker.C:
+			if config.AutoInteractive && config.interactiveManager == nil && time.Now().After(nextComputeCheck) {
+				nextComputeCheck = time.Now().Add(time.Minute)
+				if _, err := interactive.OpenNodeManager(ctx, state.NodeID); err == nil {
+					return true, errors.New("compute terminal ready; refreshing advertised capabilities")
+				}
+			}
 			if err := sendHeartbeat(); err != nil {
 				return true, err
 			}
@@ -862,7 +1075,7 @@ func runControlSession(ctx context.Context, state State, config ControlLoopConfi
 			if len(probeTargets) > 0 {
 				startNetworkProbes()
 			} else {
-				if err := sendTopology(false, nil); err != nil {
+				if err := sendTopology(false, nil, false, nil); err != nil {
 					return true, err
 				}
 			}
@@ -872,7 +1085,7 @@ func runControlSession(ctx context.Context, state State, config ControlLoopConfi
 				startNetworkProbes()
 				continue
 			}
-			if err := sendTopology(true, result.probes); err != nil {
+			if err := sendTopology(true, result.probes, true, nil); err != nil {
 				return true, err
 			}
 			select {
@@ -928,6 +1141,9 @@ func detectedMPILauncherCapabilities() []string {
 		cancel()
 		if probeErr == nil && strings.TrimSpace(string(output)) == "xirang-mpi-adapter-v1 "+launcher {
 			result = append(result, mpiLaunchCapability+"/"+launcher)
+			if managedMPI(launcher) {
+				result = append(result, "mpi-orte-v1/"+launcher)
+			}
 		}
 	}
 	return result
@@ -1001,13 +1217,17 @@ func topologySnapshot(observation TopologyObservation) *xirangv1.TopologyObserva
 	}
 	pathProbes := make([]*xirangv1.NetworkPathProbe, 0, len(observation.PathProbes))
 	for _, probe := range observation.PathProbes {
+		var observed *timestamppb.Timestamp
+		if !probe.ObservedAt.IsZero() {
+			observed = timestamppb.New(probe.ObservedAt)
+		}
 		pathProbes = append(pathProbes, &xirangv1.NetworkPathProbe{
 			TargetNodeId:    probe.TargetNodeID,
 			SourceInterface: probe.SourceInterface, SourceAddress: probe.SourceAddress,
 			TargetInterface: probe.TargetInterface, TargetAddress: probe.TargetAddress,
 			SourceSpeedBitsPerSecond: probe.SourceSpeedBitsPerSecond,
 			TargetSpeedBitsPerSecond: probe.TargetSpeedBitsPerSecond,
-			LatencyMicros:            probe.LatencyMicros, Reachable: probe.Reachable, Failure: probe.Failure,
+			LatencyMicros:            probe.LatencyMicros, Reachable: probe.Reachable, Failure: probe.Failure, ObservedAt: observed,
 		})
 	}
 	return &xirangv1.TopologyObservation{

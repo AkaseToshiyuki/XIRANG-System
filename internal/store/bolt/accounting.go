@@ -1,6 +1,7 @@
 package bolt
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -22,30 +23,18 @@ func (store *Store) ApplyAssignmentUsage(ctx context.Context, snapshot domain.As
 	err := store.database.Update(func(tx *bbolt.Tx) error {
 		jobID := tx.Bucket(jobAssignmentsBucket).Get([]byte(snapshot.AssignmentID))
 		if jobID == nil {
-			// A final usage sample can race the terminal state report on the
-			// multiplexed control stream. Terminal jobs retain AssignmentID, so
-			// locate it without reopening scheduler reservations.
-			err := tx.Bucket(jobsBucket).ForEach(func(key, encoded []byte) error {
-				var candidate domain.Job
-				if err := json.Unmarshal(encoded, &candidate); err != nil {
-					return err
-				}
-				matched := candidate.AssignmentID == snapshot.AssignmentID
-				if candidate.Allocation != nil {
-					_, matched = candidate.Allocation.MemberByAssignment(snapshot.AssignmentID)
-				}
-				if matched {
-					jobID = append([]byte(nil), key...)
-				}
+			// A final usage sample may arrive after the control assignment was released.
+			jobID = tx.Bucket(finishedAssignmentsBucket).Get([]byte(snapshot.AssignmentID))
+			if jobID == nil {
 				return nil
-			})
-			if err != nil || jobID == nil {
-				return err
 			}
 		}
 		job, err := jobFromBucket(tx, string(jobID))
 		if err != nil {
 			return err
+		}
+		if job.IsInteractive() {
+			return errors.New("interactive usage requires an ordered durable receipt")
 		}
 		previous := job.UsageCheckpoint
 		var member *domain.AllocationMember
@@ -81,10 +70,13 @@ func (store *Store) ApplyAssignmentUsage(ctx context.Context, snapshot domain.As
 			seconds := uint64(snapshot.ObservedAt.Sub(*previous.ObservedAt) / time.Second)
 			delta.WorkspaceByteSeconds = saturatingMultiply(previous.WorkspaceBytes, seconds)
 		}
-		if err := addDailyUsage(tx, delta); err != nil {
+		if err := addPeriodUsage(tx.Bucket(usageDailyBucket), delta.Date, delta); err != nil {
 			return err
 		}
 		observedAt := snapshot.ObservedAt.UTC()
+		if err := addHourlyUsage(tx, observedAt, delta); err != nil {
+			return err
+		}
 		checkpoint := domain.JobUsage{
 			CPUUsageMicros: snapshot.CPUUsageMicros, MemoryByteSeconds: snapshot.MemoryByteSeconds,
 			GPUDeviceSeconds: snapshot.GPUDeviceSeconds, WallTimeMillis: snapshot.WallTimeMillis,
@@ -149,12 +141,69 @@ func accumulateJobUsage(total domain.JobUsage, snapshot domain.AssignmentUsageSn
 	return total
 }
 
-func addDailyUsage(tx *bbolt.Tx, delta domain.DailyUsage) error {
+// Only intra-hour tariff boundaries need extra counters. One seek per receipt
+// avoids scanning rate history or retaining an entry for every sample.
+const tariffTimeLayout = "2006-01-02T15:04:05.000000000"
+
+var tariffBoundaries = []byte("billing_intrahour_boundaries")
+
+func indexTariffBoundary(index *bbolt.Bucket, at time.Time) error {
+	at = at.UTC()
+	if at.Equal(at.Truncate(time.Hour)) {
+		return nil
+	}
+	return index.Put([]byte(at.Format(tariffTimeLayout)), []byte{1})
+}
+
+func openTariffBoundaries(tx *bbolt.Tx) error {
+	index, err := tx.CreateBucketIfNotExists(tariffBoundaries)
+	if err != nil {
+		return err
+	}
+	// Rate history is small and immutable. Reopening after an older writer must
+	// also index tariffs introduced while that writer owned the database.
+	return tx.Bucket(billingRatesBucket).ForEach(func(_, v []byte) error {
+		var rate domain.BillingRate
+		if err := json.Unmarshal(v, &rate); err != nil {
+			return err
+		}
+		return indexTariffBoundary(index, rate.EffectiveAt)
+	})
+}
+
+func addHourlyUsage(tx *bbolt.Tx, observed time.Time, delta domain.DailyUsage) error {
 	if delta.OwnerID == "" {
 		return nil
 	}
-	key := []byte(delta.Date + "\x00" + delta.OwnerID)
-	bucket := tx.Bucket(usageDailyBucket)
+	hour := observed.Format("2006-01-02T15")
+	bucket := tx.Bucket(usageHourlyBucket)
+	if err := addPeriodUsage(bucket, hour, delta); err != nil {
+		return err
+	}
+	cursor := tx.Bucket(tariffBoundaries).Cursor()
+	after := append([]byte(observed.Format(tariffTimeLayout)), 0)
+	k, _ := cursor.Seek(after)
+	if k == nil {
+		k, _ = cursor.Last()
+	} else {
+		k, _ = cursor.Prev()
+	}
+	if !bytes.HasPrefix(k, []byte(hour+":")) {
+		return nil
+	}
+	key := hour + "\x00" + delta.OwnerID + "\x00" + string(k[len(time.DateOnly)+1:])
+	return addUsageAtKey(bucket, []byte(key), delta)
+}
+
+func addPeriodUsage(bucket *bbolt.Bucket, period string, delta domain.DailyUsage) error {
+	if delta.OwnerID == "" {
+		return nil
+	}
+	key := []byte(period + "\x00" + delta.OwnerID)
+	return addUsageAtKey(bucket, key, delta)
+}
+
+func addUsageAtKey(bucket *bbolt.Bucket, key []byte, delta domain.DailyUsage) error {
 	var current domain.DailyUsage
 	if encoded := bucket.Get(key); encoded != nil {
 		if err := json.Unmarshal(encoded, &current); err != nil {
@@ -163,14 +212,7 @@ func addDailyUsage(tx *bbolt.Tx, delta domain.DailyUsage) error {
 	} else {
 		current.Date, current.OwnerID, current.OwnerName = delta.Date, delta.OwnerID, delta.OwnerName
 	}
-	current.CPUUsageMicros = saturatingAdd(current.CPUUsageMicros, delta.CPUUsageMicros)
-	current.MemoryByteSeconds = saturatingAdd(current.MemoryByteSeconds, delta.MemoryByteSeconds)
-	current.GPUDeviceSeconds = saturatingAdd(current.GPUDeviceSeconds, delta.GPUDeviceSeconds)
-	current.WallTimeMillis = saturatingAdd(current.WallTimeMillis, delta.WallTimeMillis)
-	current.WorkspaceByteSeconds = saturatingAdd(current.WorkspaceByteSeconds, delta.WorkspaceByteSeconds)
-	if delta.PeakWorkspaceBytes > current.PeakWorkspaceBytes {
-		current.PeakWorkspaceBytes = delta.PeakWorkspaceBytes
-	}
+	current.AddCounters(delta)
 	encoded, err := json.Marshal(current)
 	if err != nil {
 		return err
@@ -198,23 +240,22 @@ func (store *Store) ListDailyUsage(ctx context.Context, from, to, ownerID string
 	}
 	result := []domain.DailyUsage{}
 	err := store.database.View(func(tx *bbolt.Tx) error {
-		return tx.Bucket(usageDailyBucket).ForEach(func(_, encoded []byte) error {
-			var usage domain.DailyUsage
-			if err := json.Unmarshal(encoded, &usage); err != nil {
+		cursor := tx.Bucket(usageDailyBucket).Cursor()
+		upper := to + "\x01"
+		for k, v := cursor.Seek([]byte(from + "\x00")); k != nil && string(k) < upper; k, v = cursor.Next() {
+			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if usage.Date < from || usage.Date > to || (ownerID != "" && usage.OwnerID != ownerID) {
-				return nil
+			if ownerID != "" && !strings.HasSuffix(string(k), "\x00"+ownerID) {
+				continue
+			}
+			var usage domain.DailyUsage
+			if err := json.Unmarshal(v, &usage); err != nil {
+				return err
 			}
 			result = append(result, usage)
-			return nil
-		})
-	})
-	sort.Slice(result, func(i, j int) bool {
-		if result[i].Date != result[j].Date {
-			return result[i].Date < result[j].Date
 		}
-		return result[i].OwnerID < result[j].OwnerID
+		return nil
 	})
 	return result, err
 }
@@ -233,6 +274,9 @@ func (store *Store) PutBillingRate(ctx context.Context, rate domain.BillingRate,
 			return err
 		}
 		if err := bucket.Put([]byte(rate.ID), encoded); err != nil {
+			return err
+		}
+		if err := indexTariffBoundary(tx.Bucket(tariffBoundaries), rate.EffectiveAt); err != nil {
 			return err
 		}
 		return putAudit(tx, audit)
@@ -258,4 +302,45 @@ func (store *Store) ListBillingRates(ctx context.Context) ([]domain.BillingRate,
 	})
 	sort.Slice(rates, func(i, j int) bool { return rates[i].EffectiveAt.Before(rates[j].EffectiveAt) })
 	return rates, err
+}
+
+// Read batch totals and all available hourly counters in one snapshot.
+func (store *Store) BatchBillDay(ctx context.Context, date, ownerID string) (daily domain.DailyUsage, hours map[string]domain.DailyUsage, err error) {
+	hours = make(map[string]domain.DailyUsage)
+	err = store.database.View(func(tx *bbolt.Tx) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		suffix := "\x00" + ownerID
+		if v := tx.Bucket(usageDailyBucket).Get([]byte(date + suffix)); v != nil {
+			if err := json.Unmarshal(v, &daily); err != nil {
+				return err
+			}
+		}
+		day, err := time.Parse(time.DateOnly, date)
+		if err != nil {
+			return err
+		}
+		for i := range 24 {
+			at := day.Add(time.Hour * time.Duration(i))
+			if v := tx.Bucket(usageHourlyBucket).Get([]byte(at.Format("2006-01-02T15") + suffix)); v != nil {
+				var sample domain.DailyUsage
+				if err := json.Unmarshal(v, &sample); err != nil {
+					return err
+				}
+				hours[at.Format("15:04")] = sample
+				prefix := []byte(at.Format("2006-01-02T15") + suffix + "\x00")
+				cursor := tx.Bucket(usageHourlyBucket).Cursor()
+				for k, v := cursor.Seek(prefix); bytes.HasPrefix(k, prefix); k, v = cursor.Next() {
+					var part domain.DailyUsage
+					if err := json.Unmarshal(v, &part); err != nil {
+						return err
+					}
+					hours[string(k[len(prefix):])] = part
+				}
+			}
+		}
+		return nil
+	})
+	return
 }

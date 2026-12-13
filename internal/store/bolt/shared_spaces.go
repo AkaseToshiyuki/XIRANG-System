@@ -3,6 +3,7 @@ package bolt
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sort"
 
 	"github.com/xirang-grid/xirang/internal/domain"
@@ -42,18 +43,25 @@ func (store *Store) ListSharedSpaces(ctx context.Context) ([]domain.SharedSpace,
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	result := []domain.SharedSpace{}
-	err := store.database.View(func(tx *bbolt.Tx) error {
-		return tx.Bucket(sharedSpacesBucket).ForEach(func(_, encoded []byte) error {
-			var space domain.SharedSpace
-			if err := json.Unmarshal(encoded, &space); err != nil {
-				return err
-			}
-			result = append(result, space)
-			return nil
-		})
+	var result []domain.SharedSpace
+	err := store.database.View(func(tx *bbolt.Tx) (err error) {
+		result, err = sharedSpacesInBucket(tx.Bucket(sharedSpacesBucket))
+		return err
 	})
 	sort.Slice(result, func(i, j int) bool { return result[i].UpdatedAt.After(result[j].UpdatedAt) })
+	return result, err
+}
+
+func sharedSpacesInBucket(bucket *bbolt.Bucket) ([]domain.SharedSpace, error) {
+	result := []domain.SharedSpace{}
+	err := bucket.ForEach(func(_, raw []byte) error {
+		var space domain.SharedSpace
+		if err := json.Unmarshal(raw, &space); err != nil {
+			return err
+		}
+		result = append(result, space)
+		return nil
+	})
 	return result, err
 }
 
@@ -65,6 +73,16 @@ func (store *Store) DeleteSharedSpace(ctx context.Context, id string) error {
 		bucket := tx.Bucket(sharedSpacesBucket)
 		if bucket.Get([]byte(id)) == nil {
 			return enrollment.ErrNotFound
+		}
+		spaces, err := sharedSpacesInBucket(bucket)
+		if err != nil {
+			return err
+		}
+		primaryID := domain.PrimarySharedSpaceID(spaces)
+		for _, space := range spaces {
+			if space.ID == id && (space.Primary || domain.ProtectedSharedSpace(id, primaryID)) {
+				return errors.New("cannot remove the primary shared volume or managed Build")
+			}
 		}
 		return bucket.Delete([]byte(id))
 	})

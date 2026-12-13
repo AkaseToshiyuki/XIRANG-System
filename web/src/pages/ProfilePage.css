@@ -1,0 +1,11 @@
+.profile-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 23rem), 1fr)); gap: 1rem; align-items: start; }
+.profile-grid .branding-form { min-width: 0; }
+.profile-grid .primary-button { justify-self: start; }
+.profile-bill { display: grid; gap: 1rem; min-width: 0; }
+.profile-bill-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 1rem; }
+.profile-table { overflow-x: auto; }
+.profile-table table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.profile-table caption { text-align: start; padding-block-end: .75rem; }
+.profile-table th, .profile-table td { text-align: end; padding: .65rem .8rem; border-bottom: 1px solid var(--line); white-space: nowrap; }
+.profile-table tr > :first-child { text-align: start; }
+.profile-table tfoot { font-weight: 650; }

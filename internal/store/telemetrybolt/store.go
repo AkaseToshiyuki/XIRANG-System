@@ -1,6 +1,7 @@
 package telemetrybolt
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/xirang-grid/xirang/internal/domain"
+	"github.com/xirang-grid/xirang/internal/fleetrevision"
 	"github.com/xirang-grid/xirang/internal/telemetry"
 	"go.etcd.io/bbolt"
 )
@@ -20,7 +22,10 @@ var (
 
 const defaultRetention = 720
 
+func (store *Store) FleetRevisions() fleetrevision.Source { return &store.fleet }
+
 type Store struct {
+	fleet     fleetrevision.Counters
 	database  *bbolt.DB
 	retention int
 }
@@ -61,6 +66,7 @@ func (store *Store) PutInventory(ctx context.Context, inventory domain.NodeInven
 		return err
 	}
 	return store.database.Update(func(transaction *bbolt.Tx) error {
+		transaction.OnCommit(func() { store.fleet.Changed(inventory.NodeID) })
 		return transaction.Bucket(inventoryBucket).Put([]byte(inventory.NodeID), encoded)
 	})
 }
@@ -89,6 +95,7 @@ func (store *Store) AppendObservation(ctx context.Context, observation domain.No
 		return err
 	}
 	return store.database.Update(func(transaction *bbolt.Tx) error {
+		transaction.OnCommit(func() { store.fleet.Changed(observation.NodeID) })
 		parent := transaction.Bucket(observationsBucket)
 		bucket, err := parent.CreateBucketIfNotExists([]byte(observation.NodeID))
 		if err != nil {
@@ -147,4 +154,36 @@ func observationKey(observedAt time.Time, messageID string) []byte {
 	binary.BigEndian.PutUint64(key, uint64(observedAt.UTC().UnixNano()))
 	copy(key[8:], messageID)
 	return key
+}
+
+// ReadFleet copies immutable JSON out of one bounded read transaction. No
+// borrowed mmap slices, cursors or read transactions survive the HTTP write.
+func (store *Store) ReadFleet(ctx context.Context, ids []string, inventory bool) (map[string]telemetry.FleetSample, error) {
+	if len(ids) == 0 || len(ids) > telemetry.FleetBatchSize {
+		return nil, telemetry.ErrInvalidReport
+	}
+	result := make(map[string]telemetry.FleetSample, len(ids))
+	err := store.database.View(func(tx *bbolt.Tx) error {
+		observations := tx.Bucket(observationsBucket)
+		inventories := tx.Bucket(inventoryBucket)
+		for _, id := range ids {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			key := []byte(id)
+			sample := telemetry.FleetSample{Observations: make([]json.RawMessage, 0, 2)}
+			if inventory {
+				sample.Inventory = bytes.Clone(inventories.Get(key))
+			}
+			if bucket := observations.Bucket(key); bucket != nil {
+				cursor := bucket.Cursor()
+				for _, raw := cursor.Last(); raw != nil && len(sample.Observations) < 2; _, raw = cursor.Prev() {
+					sample.Observations = append(sample.Observations, bytes.Clone(raw))
+				}
+			}
+			result[id] = sample
+		}
+		return nil
+	})
+	return result, err
 }

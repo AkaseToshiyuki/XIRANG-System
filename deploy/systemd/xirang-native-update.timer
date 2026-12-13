@@ -1,0 +1,11 @@
+[Unit]
+Description=Check for a controller-assigned XIRANG upgrade
+
+[Timer]
+OnActiveSec=5s
+OnUnitInactiveSec=40s
+RandomizedDelaySec=10s
+AccuracySec=2s
+
+[Install]
+WantedBy=timers.target

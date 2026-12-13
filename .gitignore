@@ -1,17 +1,12 @@
 # Go
 /bin/
 /dist/
-/build/local-repair/
-*.test
 *.out
-coverage.*
 
 # Web
 /web/node_modules/
 /web/dist/
 /web/.vite/
-/web/test-results/
-/web/playwright-report/
 *.tsbuildinfo
 
 # Runtime data

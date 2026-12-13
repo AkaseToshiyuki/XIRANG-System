@@ -1,10 +1,11 @@
 package build
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
-	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,11 +31,23 @@ func (service *Service) publishBuildOutput(source, destination string) error {
 	if err != nil {
 		return err
 	}
+	root, err := os.OpenRoot("/")
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return service.publishOpenFile(context.Background(), input, info, root, strings.TrimPrefix(destination, "/"))
+}
+
+func (service *Service) publishOpenFile(ctx context.Context, input *os.File, info os.FileInfo, root *os.Root, destination string) error {
+	if !fs.ValidPath(destination) || destination == "." {
+		return ErrInvalidRequest
+	}
 	uid, gid := -1, -1
 	if service.sharedWorkspace {
 		uid, gid = service.sharedUID, service.sharedGID
 	}
-	parent, err := openPublicationParent(filepath.Dir(destination), uid, gid)
+	parent, err := openPublicationParent(root, filepath.Dir(destination), uid, gid)
 	if err != nil {
 		return err
 	}
@@ -63,7 +76,7 @@ func (service *Service) publishBuildOutput(source, destination string) error {
 	if err := output.Chmod(mode); err != nil {
 		return err
 	}
-	if _, err := io.Copy(output, input); err != nil {
+	if _, err := copyWithContext(ctx, output, input); err != nil {
 		return err
 	}
 	if err := output.Sync(); err != nil {
@@ -72,16 +85,24 @@ func (service *Service) publishBuildOutput(source, destination string) error {
 	if err := output.Close(); err != nil {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return unix.Renameat(parent, name, parent, filepath.Base(destination))
 }
 
-func openPublicationParent(path string, uid, gid int) (int, error) {
-	fd, err := unix.Open("/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+func openPublicationParent(root *os.Root, path string, uid, gid int) (int, error) {
+	base, err := root.Open(".")
+	if err != nil {
+		return -1, err
+	}
+	defer base.Close()
+	fd, err := unix.FcntlInt(base.Fd(), unix.F_DUPFD_CLOEXEC, 0)
 	if err != nil {
 		return -1, err
 	}
 	for _, part := range strings.Split(strings.TrimPrefix(path, "/"), "/") {
-		if part == "" {
+		if part == "." || part == "" {
 			continue
 		}
 		next, openErr := unix.Openat(fd, part, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)

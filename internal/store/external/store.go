@@ -209,7 +209,7 @@ func Open(ctx context.Context, config Config, onStandby func()) (*Store, error) 
 		_ = database.Close()
 		return nil, err
 	}
-	local, err := boltstore.Open(config.CachePath)
+	local, err := boltstore.OpenExternalCache(config.CachePath)
 	if err != nil {
 		_ = lockConn.Close()
 		_ = database.Close()
@@ -359,6 +359,9 @@ func (store *Store) UpsertAssignmentReport(ctx context.Context, report domain.As
 	}
 	return store.persist(ctx)
 }
+func (store *Store) CreateJobs(ctx context.Context, jobs []domain.Job, key, digest string) ([]domain.Job, error) {
+	return afterCall(func() ([]domain.Job, error) { return store.Store.CreateJobs(ctx, jobs, key, digest) }, func() error { return store.persist(ctx) })
+}
 func (store *Store) CreateJob(ctx context.Context, job domain.Job) error {
 	if err := store.Store.CreateJob(ctx, job); err != nil {
 		return err
@@ -395,9 +398,12 @@ func (store *Store) RequestJobCancellation(ctx context.Context, id, reason strin
 		return store.Store.RequestJobCancellation(ctx, id, reason, grace, now)
 	}, func() error { return store.persist(ctx) })
 }
-func (store *Store) RequestJobPreemption(ctx context.Context, preemptor, node string, victims []string, reason string, grace time.Duration, now time.Time) ([]domain.Job, error) {
+func (store *Store) RequestInteractiveEnd(ctx context.Context, id string, source domain.InteractiveEndSource, now time.Time) (domain.Job, bool, error) {
+	return afterBoolCall(func() (domain.Job, bool, error) { return store.Store.RequestInteractiveEnd(ctx, id, source, now) }, func() error { return store.persist(ctx) })
+}
+func (store *Store) RequestJobPreemption(ctx context.Context, preemptor, node string, victims []string, reason string, now time.Time) ([]domain.Job, error) {
 	return afterCall(func() ([]domain.Job, error) {
-		return store.Store.RequestJobPreemption(ctx, preemptor, node, victims, reason, grace, now)
+		return store.Store.RequestJobPreemption(ctx, preemptor, node, victims, reason, now)
 	}, func() error { return store.persist(ctx) })
 }
 func (store *Store) RejectJobCancellation(ctx context.Context, assignment, reason string, now time.Time) (domain.Job, error) {
@@ -416,9 +422,17 @@ func (store *Store) ApplyAssignmentLog(ctx context.Context, report domain.Assign
 	}, func() error { return store.persist(ctx) })
 }
 func (store *Store) ReconcileOrphanedJobs(ctx context.Context, now time.Time) ([]domain.Job, error) {
-	return afterCall(func() ([]domain.Job, error) {
-		return store.Store.ReconcileOrphanedJobs(ctx, now)
-	}, func() error { return store.persist(ctx) })
+	changed, err := store.Store.ReconcileOrphanedJobs(ctx, now)
+	if err != nil {
+		return nil, err
+	}
+	if len(changed) == 0 {
+		// The Bolt sweep rolls back its transaction when no job changed.
+		bounded, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		return changed, store.CheckLeadership(bounded)
+	}
+	return changed, store.persist(ctx)
 }
 func (store *Store) PutQueuePolicy(ctx context.Context, policy domain.QueuePolicy) error {
 	if err := store.Store.PutQueuePolicy(ctx, policy); err != nil {
@@ -444,7 +458,10 @@ func (store *Store) UpdateDiscoveryCandidate(ctx context.Context, id string, upd
 	}, func() error { return store.persist(ctx) })
 }
 func (store *Store) PutBuild(ctx context.Context, build domain.Build) error {
-	if err := store.Store.PutBuild(ctx, build); err != nil {
+	return store.PutBuildWithAudit(ctx, build, nil)
+}
+func (store *Store) PutBuildWithAudit(ctx context.Context, build domain.Build, audit *domain.AuditEvent) error {
+	if err := store.Store.PutBuildWithAudit(ctx, build, audit); err != nil {
 		return err
 	}
 	return store.persist(ctx)
@@ -496,6 +513,20 @@ func (store *Store) UpdateUser(ctx context.Context, id string, update func(*doma
 	return afterCall(func() (domain.User, error) {
 		return store.Store.UpdateUser(ctx, id, update, audit)
 	}, func() error { return store.persist(ctx) })
+}
+
+func (store *Store) RemoveRetiredDirectoryEntry(ctx context.Context, id, username string, uid uint32, audit domain.AuditEvent) error {
+	if err := store.Store.RemoveRetiredDirectoryEntry(ctx, id, username, uid, audit); err != nil {
+		return err
+	}
+	return store.persist(ctx)
+}
+
+func (store *Store) RequestRetiredDataPurge(ctx context.Context, id, username string, uid uint32, audit domain.AuditEvent) error {
+	if err := store.Store.RequestRetiredDataPurge(ctx, id, username, uid, audit); err != nil {
+		return err
+	}
+	return store.persist(ctx)
 }
 
 func (store *Store) CreateUserGroup(ctx context.Context, group domain.UserGroup, audit domain.AuditEvent) error {

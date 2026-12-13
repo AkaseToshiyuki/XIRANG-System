@@ -12,12 +12,14 @@ import (
 	"os/user"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
+	"github.com/xirang-grid/xirang/internal/cpuplacement"
 	"github.com/xirang-grid/xirang/internal/domain"
 	"github.com/xirang-grid/xirang/internal/runtimeguard"
 	"github.com/xirang-grid/xirang/internal/safefile"
@@ -36,14 +38,17 @@ type NativeRunnerConfig struct {
 }
 
 type NativeRunner struct {
-	worker     domain.BuildWorker
-	credential *syscall.Credential
-	cgroupRoot string
-	shared     bool
-	lockRoot   string
-	leaseMu    sync.Mutex
-	lease      *os.File
-	quarantine error
+	worker        domain.BuildWorker
+	credential    *syscall.Credential
+	cgroupRoot    string
+	shared        bool
+	lockRoot      string
+	placementMu   sync.Mutex
+	lastPlacement *domain.CPUPlacement
+	leaseMu       sync.Mutex
+	reservedCPUs  []uint32
+	lease         *os.File
+	quarantine    error
 }
 
 func NewNativeRunner(config NativeRunnerConfig) (*NativeRunner, error) {
@@ -96,10 +101,15 @@ func NewNativeRunner(config NativeRunnerConfig) (*NativeRunner, error) {
 	if err := os.MkdirAll(config.CgroupRoot, 0o755); err != nil {
 		return nil, err
 	}
-	if _, err := os.Stat(filepath.Join(config.CgroupRoot, "cgroup.controllers")); err != nil {
+	available, err := os.ReadFile(filepath.Join(config.CgroupRoot, "cgroup.controllers"))
+	if err != nil {
 		return nil, fmt.Errorf("build cgroup root is not delegated cgroup v2: %w", err)
 	}
-	if err := os.WriteFile(filepath.Join(config.CgroupRoot, "cgroup.subtree_control"), []byte("+cpu +memory +pids"), 0o644); err != nil {
+	controllers := "+cpu +memory +pids"
+	if slices.Contains(strings.Fields(string(available)), "cpuset") {
+		controllers += " +cpuset"
+	}
+	if err := os.WriteFile(filepath.Join(config.CgroupRoot, "cgroup.subtree_control"), []byte(controllers), 0o644); err != nil {
 		return nil, fmt.Errorf("enable build cgroup controllers: %w", err)
 	}
 	if len(config.Toolchains) == 0 {
@@ -155,6 +165,28 @@ func hasBuildIdentityCapabilities() bool {
 }
 
 func (runner *NativeRunner) Worker() domain.BuildWorker { return runner.worker }
+
+// WorkerWithPlacement samples the controller-local worker at its own delegate.
+func (runner *NativeRunner) WorkerWithPlacement() domain.BuildWorker {
+	runner.placementMu.Lock()
+	defer runner.placementMu.Unlock()
+	if runner.lastPlacement == nil || time.Since(runner.lastPlacement.ObservedAt) >= 10*time.Second {
+		runner.leaseMu.Lock()
+		reserved := slices.Clone(runner.reservedCPUs)
+		runner.leaseMu.Unlock()
+		runner.lastPlacement = cpuplacement.ObservePools("", "", runner.cgroupRoot, reserved)
+	}
+	worker := runner.worker
+	worker.CPUPlacement = runner.lastPlacement
+	return worker
+}
+
+// SetReservedCPUs excludes the Agent's configured interactive exclusive pool.
+func (runner *NativeRunner) SetReservedCPUs(cpus []uint32) {
+	runner.leaseMu.Lock()
+	defer runner.leaseMu.Unlock()
+	runner.reservedCPUs = slices.Clone(cpus)
+}
 
 func (runner *NativeRunner) Run(ctx context.Context, workspace string, recipe domain.BuildRecipe) (logsResult string, runError error) {
 	outputPath := filepath.Join(workspace, filepath.FromSlash(recipe.OutputPath))
@@ -219,6 +251,12 @@ func (runner *NativeRunner) Run(ctx context.Context, workspace string, recipe do
 		if err := os.WriteFile(filepath.Join(group, name), []byte(value), 0o644); err != nil {
 			return "", fmt.Errorf("configure build cgroup %s: %w", name, err)
 		}
+	}
+	runner.leaseMu.Lock()
+	reserved := runner.reservedCPUs
+	runner.leaseMu.Unlock()
+	if err := cpuplacement.BindQuota(group, recipe.MilliCPU, reserved); err != nil {
+		return "", fmt.Errorf("assign build CPUs: %w", err)
 	}
 	output := newBuildLogTail(64 << 10)
 	for index, step := range buildSteps(recipe) {

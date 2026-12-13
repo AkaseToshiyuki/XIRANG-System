@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +15,9 @@ import (
 	"time"
 
 	xirangv1 "github.com/xirang-grid/xirang/gen/xirang/v1"
+	"github.com/xirang-grid/xirang/internal/cpuplacement"
+	"github.com/xirang-grid/xirang/internal/domain"
+	"github.com/xirang-grid/xirang/internal/interactive"
 	"golang.org/x/sys/unix"
 )
 
@@ -23,10 +27,17 @@ const cgroupPeriodMicros int64 = 100_000
 // moved into a management child before controllers are enabled for job siblings.
 type CgroupManager struct {
 	root              string
+	sysRoot           string
 	cpuset            bool
+	reservedCPUs      []uint32
 	deviceEnforcement bool
 	deviceReason      string
 	devicePaths       map[string]map[string]bool
+	activeGroups      sync.Map // absolute cgroup path -> immutable placement on a prepared assignment
+	deviceOwners      map[string]*assignmentCgroup
+	idleBatchGPUs     func(context.Context, []domain.InteractiveGPU) ([]domain.InteractiveGPU, error)
+	accelerators      func() []DeviceInventory
+	attachDeviceRules func(string, []deviceRule) (io.Closer, error)
 	mu                sync.Mutex
 }
 
@@ -35,6 +46,8 @@ type assignmentCgroup struct {
 	manager         *CgroupManager
 	deviceLink      io.Closer
 	selectedDevices map[string][]string
+	deviceUUIDs     map[string]string
+	removed         bool
 }
 
 func OpenCgroupManager(root string) (*CgroupManager, error) {
@@ -83,7 +96,13 @@ func OpenCgroupManager(root string) (*CgroupManager, error) {
 	if err := os.WriteFile(filepath.Join(root, "cgroup.subtree_control"), []byte(controllerEnableText(string(controllers))), 0o644); err != nil {
 		return nil, fmt.Errorf("enable delegated CPU and memory controllers: %w", err)
 	}
-	manager := &CgroupManager{root: root, cpuset: strings.Contains(available, " cpuset ")}
+	manager := &CgroupManager{
+		root: root, sysRoot: "/sys", cpuset: strings.Contains(available, " cpuset "),
+		idleBatchGPUs:     (*interactive.NodeManager)(nil).IdleBatchGPUs,
+		accelerators:      func() []DeviceInventory { return collectAccelerators("/sys/class/drm", "/proc/driver/nvidia/gpus") },
+		attachDeviceRules: attachCgroupDeviceRules,
+		deviceOwners:      make(map[string]*assignmentCgroup),
+	}
 	if fileSystemType(root, unix.CGROUP2_SUPER_MAGIC) {
 		if probeErr := probeDeviceEnforcement(root); probeErr == nil {
 			manager.deviceEnforcement = true
@@ -177,6 +196,9 @@ func (manager *CgroupManager) ConfigureDeviceAccess(credential *syscall.Credenti
 	if len(paths["nvidia.com/gpu"]) > 0 && !credentialCanAccess("/dev/nvidiactl", credential) {
 		delete(paths, "nvidia.com/gpu")
 	}
+	if !credentialCanAccess("/dev/kfd", credential) {
+		delete(paths, domain.AMDResource)
+	}
 	manager.devicePaths = paths
 	resources := make([]string, 0, len(paths))
 	for resource := range paths {
@@ -209,6 +231,10 @@ func credentialCanAccess(path string, credential *syscall.Credential) bool {
 }
 
 func (manager *CgroupManager) Prepare(assignmentID string, attempt uint32, resources *xirangv1.ResourceRequest) (*assignmentCgroup, error) {
+	return manager.prepare(context.Background(), assignmentID, attempt, resources)
+}
+
+func (manager *CgroupManager) prepare(ctx context.Context, assignmentID string, attempt uint32, resources *xirangv1.ResourceRequest) (*assignmentCgroup, error) {
 	if manager == nil || resources == nil || resources.MilliCpu <= 0 || resources.MemoryBytes == 0 {
 		return nil, errors.New("positive CPU and memory cgroup limits are required")
 	}
@@ -225,7 +251,19 @@ func (manager *CgroupManager) Prepare(assignmentID string, attempt uint32, resou
 	defer manager.mu.Unlock()
 	name := "job-" + workspaceName(assignmentID, attempt)[:24]
 	path := filepath.Join(manager.root, name)
-	if err := os.Mkdir(path, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
+	if _, active := manager.activeGroups.Load(path); active {
+		return nil, errors.New("assignment cgroup is already in use")
+	}
+	if err := os.Mkdir(path, 0755); errors.Is(err, os.ErrExist) {
+		// A failed pre-launch attempt may leave an empty kernel cgroup. rmdir
+		// only succeeds if no processes or child cgroups remain.
+		if err := unix.Rmdir(path); err != nil {
+			return nil, fmt.Errorf("previous assignment cgroup is still in use: %w", err)
+		}
+		if err := os.Mkdir(path, 0755); err != nil {
+			return nil, fmt.Errorf("recreate assignment cgroup: %w", err)
+		}
+	} else if err != nil {
 		return nil, fmt.Errorf("create assignment cgroup: %w", err)
 	}
 	quota := resources.MilliCpu * cgroupPeriodMicros / 1000
@@ -252,31 +290,115 @@ func (manager *CgroupManager) Prepare(assignmentID string, attempt uint32, resou
 			_ = removeCgroup(path)
 			return nil, errors.New("invalid NUMA node list")
 		}
-		if err := os.WriteFile(filepath.Join(path, "cpuset.mems"), []byte(resources.NumaNodes), 0o644); err != nil {
+		if err := writeAssignmentMask(path, "cpuset.mems", resources.NumaNodes); err != nil {
 			_ = removeCgroup(path)
 			return nil, fmt.Errorf("configure assignment NUMA nodes: %w", err)
 		}
 	}
-	if resources.CpuSet != "" {
-		if !validCPUList(resources.CpuSet) {
-			_ = removeCgroup(path)
-			return nil, errors.New("invalid CPU set")
-		}
-		if err := os.WriteFile(filepath.Join(path, "cpuset.cpus"), []byte(resources.CpuSet), 0o644); err != nil {
-			_ = removeCgroup(path)
-			return nil, fmt.Errorf("configure assignment CPU set: %w", err)
+	group := &assignmentCgroup{path: path, manager: manager}
+	if err := group.placeResources(ctx, resources); err != nil {
+		return nil, errors.Join(err, removeCgroup(path))
+	}
+	if len(resources.Devices) == 0 {
+		if err := group.denyUnrequestedAMD(); err != nil {
+			return nil, errors.Join(err, removeCgroup(path))
 		}
 	}
-	group := &assignmentCgroup{path: path, manager: manager}
-	if len(resources.Devices) != 0 {
-		selected, err := group.authorizeDevices(resources.Devices, resources.NumaNodes)
-		if err != nil {
-			_ = removeCgroup(path)
-			return nil, err
+	manager.activeGroups.Store(path, group)
+	for _, paths := range group.selectedDevices {
+		for _, p := range paths {
+			manager.deviceOwners[p] = group
 		}
-		group.selectedDevices = selected
 	}
 	return group, nil
+}
+
+// The manager lock serializes device leases through selection and successful
+// cgroup creation. The host lock covers CPU decisions shared with other runners.
+func (group *assignmentCgroup) placeResources(ctx context.Context, resources *xirangv1.ResourceRequest) error {
+	manager := group.manager
+	if resources.CpuSet != "" && !validCPUList(resources.CpuSet) {
+		return errors.New("invalid CPU set")
+	}
+	if len(resources.Devices) == 0 && resources.CpuSet == "" {
+		if !manager.cpuset {
+			return nil
+		}
+		return cpuplacement.BindQuota(group.path, resources.MilliCpu, manager.reservedCPUs)
+	}
+	var devices []DeviceInventory
+	var topo cpuplacement.Locality
+	var idle map[string]bool
+	if len(resources.Devices) > 0 {
+		devices = manager.accelerators()
+		if resources.Devices[domain.NVIDIAResource] > 0 || resources.Devices[domain.AMDResource] > 0 {
+			var err error
+			idle, err = manager.idleGPUIdentities(ctx, devices, resources.Devices)
+			if err != nil {
+				return err
+			}
+		}
+		topo = cpuplacement.HostLocality(manager.sysRoot)
+	}
+	release, err := cpuplacement.Lock()
+	if err != nil {
+		return err
+	}
+	defer release()
+	var pool cpuplacement.QuotaPool
+	var ranks map[uint32]int
+	if len(resources.Devices) > 0 {
+		if manager.cpuset && resources.CpuSet == "" {
+			pool, err = cpuplacement.ReadQuotaPool(group.path, manager.reservedCPUs, filepath.Join(manager.sysRoot, "devices/system/cpu"))
+			if err != nil {
+				return err
+			}
+		}
+		selected, err := group.selectDevices(devices, resources, pool, topo, idle)
+		if err != nil {
+			return err
+		}
+		ranks = topo.CPURanks(selected)
+	}
+	if resources.CpuSet != "" {
+		if err := writeAssignmentMask(group.path, "cpuset.cpus", resources.CpuSet); err != nil {
+			return fmt.Errorf("configure assignment CPU set: %w", err)
+		}
+	} else if err := pool.Bind(group.path, resources.MilliCpu, ranks); err != nil {
+		return fmt.Errorf("bind assignment CPUs: %w", err)
+	}
+	if len(resources.Devices) > 0 {
+		return group.authorizeDevices(devices)
+	}
+	return nil
+}
+
+// Linux may accept a configured mask but intersect it with the delegate or
+// online CPUs/nodes. Never launch a request whose explicit mask was narrowed.
+func writeAssignmentMask(group, control, value string) error {
+	path := filepath.Join(group, control)
+	if err := os.WriteFile(path, []byte(value), 0644); err != nil {
+		return err
+	}
+	effective, err := os.ReadFile(path + ".effective")
+	if errors.Is(err, os.ErrNotExist) && !fileSystemType(group, unix.CGROUP2_SUPER_MAGIC) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	want, err := domain.ParseCPUSet(value)
+	if err != nil {
+		return err
+	}
+	got, err := domain.ParseCPUSet(strings.TrimSpace(string(effective)))
+	if err != nil {
+		return err
+	}
+	if domain.FormatCPUSet(want) != domain.FormatCPUSet(got) {
+		return fmt.Errorf("%s effective mask %q differs from requested %q", control, strings.TrimSpace(string(effective)), value)
+	}
+	return nil
 }
 
 func (group *assignmentCgroup) AddProcess(pid int) error {
@@ -322,12 +444,32 @@ func (group *assignmentCgroup) Cleanup() error {
 	if group == nil {
 		return nil
 	}
-	var linkErr error
-	if group.deviceLink != nil {
-		linkErr = group.deviceLink.Close()
-		group.deviceLink = nil
+	if group.manager != nil {
+		group.manager.mu.Lock()
+		defer group.manager.mu.Unlock()
 	}
-	return errors.Join(linkErr, removeCgroup(group.path))
+	if group.removed {
+		return nil
+	}
+	// Keep the filter and device reservation while the cgroup still exists.
+	if err := removeCgroup(group.path); err != nil {
+		return err
+	}
+	group.removed = true
+	if group.manager != nil {
+		group.manager.activeGroups.Delete(group.path)
+		for _, paths := range group.selectedDevices {
+			for _, p := range paths {
+				if group.manager.deviceOwners[p] == group {
+					delete(group.manager.deviceOwners, p)
+				}
+			}
+		}
+	}
+	if group.deviceLink != nil {
+		return group.deviceLink.Close()
+	}
+	return nil
 }
 
 func (group *assignmentCgroup) KillAll() error {

@@ -1,111 +1,121 @@
+import { fleetTelemetryReader } from "../lib/fleet-telemetry";
+import { useNodeIndicators } from "../lib/use-node-indicators";
+import { nodeDisplayName } from "../lib/node-name";
 import { useEffect, useMemo, useState } from "react";
-import { getNodeInventory, getNodeObservations, getNodes, getTopology } from "../api/client";
-import type { ClusterNode, NodeResourceObservation, TopologySnapshot } from "../api/contracts";
+import { getNodes, getTopology } from "../api/client";
+import type { ClusterNode, TopologySnapshot } from "../api/contracts";
+import { pollWhileVisible } from "../lib/telemetry-polling";
+import { telemetryState, type NodeSample } from "../lib/telemetry-state";
+import { NodeHeatmaps } from "../components/NodeHeatmaps";
 import { MetricCard } from "../components/MetricCard";
-import { formatBitRate, formatBytes, percentage, relativeTime } from "../lib/format";
+import { formatBitRate, formatBytes, formatWholePercent, percentage, relativeTime } from "../lib/format";
 import { usePreferences } from "../app/preferences";
-import { aggregateBidirectionalRate, buildObservedLinks, nodeRate, NodeTopologyGraph, type NodeRate } from "./TopologyPage";
-
-interface NodeSample {
-  node: ClusterNode;
-  observations: NodeResourceObservation[];
-}
+import { aggregateInterfaceRates, buildObservedLinks, nodeRate, NodeTopologyGraph, type NodeRate } from "./TopologyPage";
 
 interface OverviewPageProps {
+  isAdmin: boolean;
   token: string;
   onNavigate: (page: "Topology" | "Nodes") => void;
 }
 
-export function OverviewPage({ token, onNavigate }: OverviewPageProps) {
-  const { refreshMs, t } = usePreferences();
+export function OverviewPage({ token, isAdmin, onNavigate }: OverviewPageProps) {
+  const { polling, t } = usePreferences();
   const [nodes, setNodes] = useState<ClusterNode[]>([]);
+  const indicators = useNodeIndicators(nodes, token, isAdmin);
   const [samples, setSamples] = useState<NodeSample[]>([]);
   const [rates, setRates] = useState<Record<string, NodeRate>>({});
-  const [topology, setTopology] = useState<TopologySnapshot | null>(null);
-  const [error, setError] = useState("");
+  const [topology, setTopology] = useState<TopologySnapshot | null>();
+  const [telemetryError, setTelemetryError] = useState("");
+  const [topologyError, setTopologyError] = useState("");
+  const error = telemetryError || topologyError;
+  const [nodesUnavailable, setNodesUnavailable] = useState(false);
   const [loading, setLoading] = useState(true);
   const [updatedAt, setUpdatedAt] = useState<Date | null>(null);
 
   useEffect(() => {
-    const controller = new AbortController();
-    const refresh = async () => {
+    const readFleet = fleetTelemetryReader(token);
+    const refresh = async (signal: AbortSignal) => {
       try {
-        const [nodeItems, topologySnapshot] = await Promise.all([
-          getNodes(token, controller.signal),
-          getTopology(token, undefined, controller.signal).catch((cause) => {
-            if (cause instanceof Error && cause.message === "No topology snapshot has been reported yet") return null;
-            throw cause;
-          }),
-        ]);
+        const nodeItems = await getNodes(token, signal);
         const currentNodes = nodeItems.filter((node) => node.status !== "rejected");
-        const observationResults = await Promise.all(currentNodes.map(async (node) => {
-            try {
-              const [observations, inventory] = await Promise.all([
-                getNodeObservations(node.id, token, 2, controller.signal),
-                getNodeInventory(node.id, token, controller.signal),
-              ]);
-              return { sample: { node, observations }, rate: nodeRate(observations, inventory.networkInterfaces ?? []) };
-            } catch {
-              return { sample: { node, observations: [] }, rate: { interfaces: [] } as NodeRate };
-            }
-          }));
-        if (!controller.signal.aborted) {
+        if (signal.aborted) return;
+        setNodes(previous => previous.length ? previous : currentNodes);
+        const records = await readFleet(currentNodes.map(node => node.id), signal);
+        const observationResults = currentNodes.map(node => {
+          const { observations, inventory } = records.get(node.id)!;
+          return { sample: { node, observations }, rate: nodeRate(observations, inventory?.networkInterfaces ?? []) };
+        });
+        if (!signal.aborted) {
           setNodes(currentNodes);
           setSamples(observationResults.map((result) => result.sample));
           setRates(Object.fromEntries(observationResults.map((result) => [result.sample.node.id, result.rate])));
-          setTopology(topologySnapshot);
+          setNodesUnavailable(false);
           setUpdatedAt(new Date());
-          setError("");
+          setTelemetryError("");
         }
       } catch (cause) {
-        if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : "Unable to load cluster overview");
+        if (!signal.aborted) {
+          setNodesUnavailable(true);
+          setTelemetryError(cause instanceof Error ? cause.message : t("无法读取集群概览", "Unable to load cluster overview"));
+        }
+        return false;
       } finally {
-        if (!controller.signal.aborted) setLoading(false);
+        if (!signal.aborted) setLoading(false);
       }
     };
-    void refresh();
-    const interval = window.setInterval(() => void refresh(), refreshMs);
-    return () => {
-      controller.abort();
-      window.clearInterval(interval);
-    };
-  }, [token, refreshMs]);
+    return pollWhileVisible(refresh, polling);
+  }, [token, polling, t]);
 
-  const summary = useMemo(() => {
-    let usedCPU = 0;
-    let totalCPU = 0;
-    let usedMemory = 0;
-    let totalMemory = 0;
-    let measuredCPU = 0;
-    let measuredMemory = 0;
-    let measuredNodes = 0;
-    for (const sample of samples) {
-      const latest = sample.observations[0];
-      totalCPU += sample.node.capacity.milliCpu;
-      totalMemory += sample.node.capacity.memoryBytes;
-      if (!latest) continue;
-      measuredNodes++;
-      measuredCPU += sample.node.capacity.milliCpu;
-      measuredMemory += sample.node.capacity.memoryBytes;
-      usedCPU += latest.usedMilliCpu;
-      usedMemory += latest.usedMemoryBytes;
+  useEffect(() => pollWhileVisible(async signal => {
+    try {
+      const snapshot = await getTopology(token, undefined, signal);
+      if (!signal.aborted) {
+        setTopology(snapshot);
+        setTopologyError("");
+      }
+    } catch (cause) {
+      if (signal.aborted) return;
+      if (cause instanceof Error && cause.message === "No topology snapshot has been reported yet") {
+        setTopology(null);
+        setTopologyError("");
+        return;
+      }
+      setTopologyError(cause instanceof Error ? cause.message : t("无法读取集群拓扑", "Unable to load cluster topology"));
+      return false;
     }
-    const links = buildObservedLinks(nodes, rates, topology, {});
-    return {
-      usedCPU, totalCPU, measuredCPU, usedMemory, totalMemory, measuredMemory, measuredNodes,
-      networkBits: aggregateBidirectionalRate(links),
-      networkLinks: links.length, links,
-    };
-  }, [nodes, rates, samples, topology]);
+  }, polling), [polling, t, token]);
 
-  const loadedNodes = useMemo(() => samples.map((sample) => {
-    const latest = sample.observations[0];
-    return {
-      ...sample,
-      cpu: latest ? percentage(latest.usedMilliCpu, sample.node.capacity.milliCpu) : 0,
-      memory: latest ? percentage(latest.usedMemoryBytes, sample.node.capacity.memoryBytes) : 0,
-    };
-  }).sort((left, right) => Math.max(right.cpu, right.memory) - Math.max(left.cpu, left.memory)).slice(0, 5), [samples]);
+  const [freshnessTick, setFreshnessTick] = useState(0);
+  useEffect(() => {
+    const now = Date.now();
+    let next = Infinity;
+    for (const { observations } of samples) {
+      const latest = observations[0];
+      if (!latest) continue;
+      for (const timestamp of [latest.observedAt, latest.receivedAt ?? latest.observedAt]) {
+        const at = Date.parse(timestamp);
+        for (const boundary of [at - 30_000, at + 180_001]) {
+          if (boundary > now) next = Math.min(next, boundary);
+        }
+      }
+    }
+    if (!Number.isFinite(next)) return;
+    const timer = window.setTimeout(() => setFreshnessTick(tick => tick + 1), next - now);
+    return () => window.clearTimeout(timer);
+  }, [samples, freshnessTick]);
+  const now = Date.now();
+  const measured = samples.filter(sample => !telemetryState(sample, now, nodesUnavailable, t));
+  const usedCPU = measured.reduce((sum, { observations }) => sum + observations[0].usedMilliCpu, 0);
+  const measuredCPU = measured.reduce((sum, { node }) => sum + node.capacity.milliCpu, 0);
+  const usedMemory = measured.reduce((sum, { observations }) => sum + observations[0].usedMemoryBytes, 0);
+  const measuredMemory = measured.reduce((sum, { node }) => sum + node.capacity.memoryBytes, 0);
+  const network = aggregateInterfaceRates(measured.map(sample => sample.node), rates);
+  const links = useMemo(() => buildObservedLinks(nodes, rates, topology ?? null, {}), [nodes, rates, topology]);
+  const loadedNodes = measured.map((sample) => ({
+    ...sample,
+    cpu: percentage(sample.observations[0].usedMilliCpu, sample.node.capacity.milliCpu),
+    memory: percentage(sample.observations[0].usedMemoryBytes, sample.node.capacity.memoryBytes),
+  })).sort((left, right) => Math.max(right.cpu, right.memory) - Math.max(left.cpu, left.memory)).slice(0, 5);
 
   const ready = nodes.filter((node) => node.status === "ready").length;
   const pending = nodes.filter((node) => node.status === "pending_approval").length;
@@ -121,10 +131,10 @@ export function OverviewPage({ token, onNavigate }: OverviewPageProps) {
     {error && <p className="error-banner" role="alert">{error}</p>}
 
     <section className="metrics-grid" aria-label={t("集群指标", "Cluster metrics")}>
-      <MetricCard label={t("纳管节点", "Managed nodes")} value={loading ? "—" : `${ready} / ${nodes.length}`} detail={pending ? t(`${pending} 个等待审批`, `${pending} waiting for approval`) : t("就绪 / 总数", "Ready / total")} />
-      <MetricCard label={t("CPU 利用率", "CPU utilization")} value={summary.measuredNodes ? `${percentage(summary.usedCPU, summary.measuredCPU).toFixed(0)}%` : "—"} detail={t(`可见 ${(summary.totalCPU / 1000).toFixed(0)} 个逻辑核心`, `${(summary.totalCPU / 1000).toFixed(0)} logical cores visible`)} tone="violet" progress={percentage(summary.usedCPU, summary.measuredCPU)} />
-      <MetricCard label={t("内存利用率", "Memory utilization")} value={summary.measuredNodes ? `${percentage(summary.usedMemory, summary.measuredMemory).toFixed(0)}%` : "—"} detail={t(`已用 ${formatBytes(summary.usedMemory)} · 可见 ${formatBytes(summary.totalMemory)}`, `${formatBytes(summary.usedMemory)} used · ${formatBytes(summary.totalMemory)} visible`)} tone="amber" progress={percentage(summary.usedMemory, summary.measuredMemory)} />
-      <MetricCard label={t("网络活动", "Network activity")} value={summary.measuredNodes > 0 ? formatBitRate(summary.networkBits) : "—"} detail={t(`${summary.networkLinks} 条连接 · 双向速率`, `${summary.networkLinks} ${summary.networkLinks === 1 ? "link" : "links"} · bidirectional`)} />
+      <MetricCard label={t("纳管节点", "Managed nodes")} value={loading && nodes.length === 0 ? "—" : `${ready} / ${nodes.length}`} detail={pending ? t(`${pending} 个等待审批`, `${pending} waiting for approval`) : t("就绪 / 总数", "Ready / total")} />
+      <MetricCard label={t("CPU 利用率", "CPU utilization")} value={measuredCPU > 0 ? formatWholePercent(percentage(usedCPU, measuredCPU)) : "—"} detail={t(`采样节点 ${measured.length}/${nodes.length}`, `Sampled nodes ${measured.length}/${nodes.length}`)} tone="violet" progress={percentage(usedCPU, measuredCPU)} />
+      <MetricCard label={t("内存利用率", "Memory utilization")} value={measuredMemory > 0 ? formatWholePercent(percentage(usedMemory, measuredMemory)) : "—"} detail={t(`采样节点 ${measured.length}/${nodes.length} · 已用 ${formatBytes(usedMemory)}`, `Sampled nodes ${measured.length}/${nodes.length} · ${formatBytes(usedMemory)} used`)} tone="amber" progress={percentage(usedMemory, measuredMemory)} />
+      <MetricCard label={t("接口发送速率", "Interface transmit rate")} value={network.transmittedBits === undefined ? "—" : formatBitRate(network.transmittedBits)} detail={t(`接口接收速率 ${network.receivedBits === undefined ? "—" : formatBitRate(network.receivedBits)}`, `Interface receive rate ${network.receivedBits === undefined ? "—" : formatBitRate(network.receivedBits)}`)} />
     </section>
 
     <section className="content-grid">
@@ -134,9 +144,9 @@ export function OverviewPage({ token, onNavigate }: OverviewPageProps) {
           <button className="text-button" type="button" onClick={() => onNavigate("Topology")}>{t("查看完整拓扑", "View full topology")} <span aria-hidden="true">→</span></button>
         </div>
         <div className="overview-graph">
-          {nodes.length > 0 ? <NodeTopologyGraph nodes={nodes} links={summary.links} compact onSelect={(selection) => onNavigate(selection.kind === "node" ? "Nodes" : "Topology")} /> : <div className="compact-empty">{loading ? t("正在读取节点…", "Loading nodes…") : t("尚无已加入节点", "No enrolled nodes")}</div>}
+          {nodes.length > 0 ? <NodeTopologyGraph nodes={nodes} links={links} indicators={indicators} compact onSelect={(selection) => onNavigate(selection.kind === "node" ? "Nodes" : "Topology")} /> : <div className="compact-empty">{loading ? t("正在读取节点…", "Loading nodes…") : t("尚无已加入节点", "No enrolled nodes")}</div>}
         </div>
-        {nodes.length > 0 && <div className="graph-footnote"><span>{t(`${nodes.length} 个节点 · ${summary.links.length} 条连接`, `${nodes.length} nodes · ${summary.links.length} links`)}</span>{!summary.links.length && <span>{t("暂无节点连接数据", "No node links available")}</span>}</div>}
+        {nodes.length > 0 && <div className="graph-footnote"><span>{t(`${nodes.length} 个节点 · ${links.length} 条连接`, `${nodes.length} nodes · ${links.length} links`)}</span>{topology !== undefined && !links.length && <span>{t("暂无节点连接数据", "No node links available")}</span>}</div>}
       </article>
 
       <article className="panel load-panel">
@@ -146,15 +156,16 @@ export function OverviewPage({ token, onNavigate }: OverviewPageProps) {
         </div>
         <div className="node-list">
           {loadedNodes.map(({ node, observations, cpu, memory }) => <div className="node-row" key={node.id}>
-            <div className="node-identity"><span className={`state-dot state-dot--${node.status}`} /><div><strong>{node.name}</strong><span>{node.architecture} · {relativeTime(node.lastSeenAt)}</span></div></div>
+            <div className="node-identity"><span className={`state-dot state-dot--${indicators[node.id].tone}`} role="img" aria-label={indicators[node.id].label} title={indicators[node.id].detail} /><div><strong>{nodeDisplayName(node)}</strong><span>{node.architecture} · {relativeTime(node.lastSeenAt)}</span></div></div>
             <div className="dual-load">
-              <div><span>CPU</span><i><b style={{ width: `${cpu}%` }} /></i><strong>{observations[0] ? `${cpu.toFixed(0)}%` : "—"}</strong></div>
-              <div><span>RAM</span><i><b style={{ width: `${memory}%` }} /></i><strong>{observations[0] ? `${memory.toFixed(0)}%` : "—"}</strong></div>
+              <div><span>CPU</span><i><b style={{ width: `${cpu}%` }} /></i><strong>{observations[0] ? formatWholePercent(cpu) : "—"}</strong></div>
+              <div><span>RAM</span><i><b style={{ width: `${memory}%` }} /></i><strong>{observations[0] ? formatWholePercent(memory) : "—"}</strong></div>
             </div>
           </div>)}
           {!loading && loadedNodes.length === 0 && <div className="compact-empty">{t("还没有节点遥测数据", "No node telemetry is available yet")}</div>}
         </div>
       </article>
     </section>
+    <NodeHeatmaps now={now} samples={samples} loading={loading} failed={nodesUnavailable} />
   </section>;
 }

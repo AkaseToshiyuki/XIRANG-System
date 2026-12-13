@@ -1,0 +1,13 @@
+#!/bin/sh
+# Add the Agent's NFS dependencies before systemd constructs its mount namespace.
+# fstab entries tagged by XIRANG are the source of truth as nodes join/leave a share.
+set -eu
+out=${1:?generator output directory required}
+[ -r /etc/fstab ] || exit 0
+awk '$1 !~ /^#/ && $2 ~ /^\// && ($3 == "nfs" || $3 == "nfs4") && $7 == "#" && $8 ~ /^xirang:[[:alnum:]_-]+$/ {print $2}' /etc/fstab |
+while IFS= read -r path; do
+    unit=$(systemd-escape --path --suffix=mount -- "$path")
+    dropin="$out/xirang-agent.service.d"
+    mkdir -p "$dropin"
+    printf '[Unit]\nWants=%s\nAfter=%s\n' "$unit" "$unit" > "$dropin/45-$unit.conf"
+done

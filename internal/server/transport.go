@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 
+	"go.etcd.io/bbolt"
+
 	buildmanager "github.com/xirang-grid/xirang/internal/build"
 
 	"github.com/xirang-grid/xirang/internal/accounting"
@@ -27,6 +29,7 @@ import (
 	"github.com/xirang-grid/xirang/internal/flow"
 	"github.com/xirang-grid/xirang/internal/hosthealth"
 	"github.com/xirang-grid/xirang/internal/identity"
+	"github.com/xirang-grid/xirang/internal/interactive"
 	"github.com/xirang-grid/xirang/internal/jobtemplate"
 	"github.com/xirang-grid/xirang/internal/notification"
 	"github.com/xirang-grid/xirang/internal/scheduler"
@@ -98,6 +101,20 @@ func decodeJSON(writer http.ResponseWriter, request *http.Request, destination a
 func writeError(writer http.ResponseWriter, err error) {
 	status := http.StatusInternalServerError
 	switch {
+	case errors.Is(err, accounting.ErrOverflow):
+		status = http.StatusUnprocessableEntity
+	case errors.Is(err, bbolt.ErrFileSizeLimit):
+		status = http.StatusInsufficientStorage
+	case errors.Is(err, domain.ErrMaintenance):
+		status = http.StatusServiceUnavailable
+	case errors.Is(err, interactive.ErrInvalid):
+		status = http.StatusBadRequest
+	case errors.Is(err, interactive.ErrConflict):
+		status = http.StatusConflict
+	case errors.Is(err, interactive.ErrUnavailable):
+		status = http.StatusServiceUnavailable
+	case errors.Is(err, scheduler.ErrNoCapacity):
+		status = http.StatusConflict
 	case errors.Is(err, alertpolicy.ErrInvalid):
 		status = http.StatusBadRequest
 	case errors.Is(err, alertpolicy.ErrConflict):
@@ -122,12 +139,18 @@ func writeError(writer http.ResponseWriter, err error) {
 		status = http.StatusBadRequest
 	case errors.Is(err, enrollment.ErrInvalidToken), errors.Is(err, enrollment.ErrUnauthorized), errors.Is(err, identity.ErrUnauthorized):
 		status = http.StatusUnauthorized
-	case errors.Is(err, identity.ErrForbidden):
+	case errors.Is(err, identity.ErrForbidden), errors.Is(err, scheduler.ErrQueueForbidden):
 		status = http.StatusForbidden
 	case errors.Is(err, buildmanager.ErrForbidden):
 		status = http.StatusForbidden
 	case errors.Is(err, clusterops.ErrForbidden):
 		status = http.StatusForbidden
+	case errors.Is(err, clusterops.ErrSourceExportUnavailable):
+		writeJSON(writer, http.StatusServiceUnavailable, map[string]string{"error": clusterops.ErrSourceExportUnavailable.Error()})
+		return
+	case errors.Is(err, clusterops.ErrSourceFileAccessUnavailable):
+		writeJSON(writer, http.StatusServiceUnavailable, map[string]string{"error": clusterops.ErrSourceFileAccessUnavailable.Error()})
+		return
 	case errors.Is(err, enrollment.ErrNotFound), errors.Is(err, discovery.ErrNotFound), errors.Is(err, buildmanager.ErrNotFound), errors.Is(err, identity.ErrNotFound), errors.Is(err, backup.ErrNotFound), errors.Is(err, jobtemplate.ErrNotFound):
 		status = http.StatusNotFound
 	case errors.Is(err, telemetry.ErrNotFound):
@@ -152,7 +175,7 @@ func writeError(writer http.ResponseWriter, err error) {
 		status = http.StatusServiceUnavailable
 	}
 	message := http.StatusText(status)
-	if status < 500 {
+	if status < 500 || errors.Is(err, domain.ErrMaintenance) {
 		message = err.Error()
 	}
 	var unsatisfiable *scheduler.UnsatisfiableError

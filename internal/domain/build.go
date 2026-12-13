@@ -60,22 +60,33 @@ type BuildArtifact struct {
 	RoutingApproved     bool              `json:"routingApproved,omitempty"`
 }
 
+// SoftwareSnapshotDirectory is reserved for controller-created Build snapshots.
+const SoftwareSnapshotDirectory = ".xirang-software-v1"
+
 type Build struct {
-	ID         string        `json:"id"`
-	OwnerID    string        `json:"ownerId,omitempty"`
-	OwnerName  string        `json:"ownerName,omitempty"`
-	Status     BuildStatus   `json:"status"`
-	Recipe     BuildRecipe   `json:"recipe"`
-	WorkerID   string        `json:"workerId"`
-	LogTail    string        `json:"logTail,omitempty"`
-	Failure    string        `json:"failure,omitempty"`
-	Artifact   BuildArtifact `json:"artifact,omitempty"`
-	CreatedAt  time.Time     `json:"createdAt"`
-	StartedAt  time.Time     `json:"startedAt"`
-	FinishedAt *time.Time    `json:"finishedAt,omitempty"`
+	RegisteredSoftware bool          `json:"registeredSoftware,omitempty"`
+	ID                 string        `json:"id"`
+	OwnerID            string        `json:"ownerId,omitempty"`
+	OwnerName          string        `json:"ownerName,omitempty"`
+	Status             BuildStatus   `json:"status"`
+	Recipe             BuildRecipe   `json:"recipe"`
+	WorkerID           string        `json:"workerId"`
+	LogTail            string        `json:"logTail,omitempty"`
+	LogsObservedAt     *time.Time    `json:"logsObservedAt,omitempty"`
+	Failure            string        `json:"failure,omitempty"`
+	Artifact           BuildArtifact `json:"artifact,omitempty"`
+	CreatedAt          time.Time     `json:"createdAt"`
+	StartedAt          time.Time     `json:"startedAt"`
+	FinishedAt         *time.Time    `json:"finishedAt,omitempty"`
+}
+
+func (b Build) Published() bool {
+	return b.Status == BuildStatusSucceeded && b.Artifact.RoutingApproved &&
+		b.Artifact.Application != "" && len(b.Artifact.RuntimeNodeIDs) != 0
 }
 
 type BuildWorker struct {
+	CPUPlacement          *CPUPlacement         `json:"cpuPlacement,omitempty"`
 	ID                    string                `json:"id"`
 	Architecture          string                `json:"architecture"`
 	Toolchains            []string              `json:"toolchains"`

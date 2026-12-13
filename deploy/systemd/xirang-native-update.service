@@ -1,0 +1,11 @@
+[Unit]
+Description=Receive a signed XIRANG worker upgrade
+After=network-online.target
+ConditionPathExists=/var/lib/xirang-agent/state.json
+ConditionPathExists=!/var/lib/xirang/admin.token
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/usr/local/bin/xirang-agent native-poll
+TimeoutStartSec=10min

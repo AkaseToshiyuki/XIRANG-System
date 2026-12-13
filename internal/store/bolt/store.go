@@ -10,47 +10,54 @@ import (
 	"sort"
 	"time"
 
-	"go.etcd.io/bbolt"
-
 	"github.com/xirang-grid/xirang/internal/domain"
 	"github.com/xirang-grid/xirang/internal/enrollment"
+	"github.com/xirang-grid/xirang/internal/fleetrevision"
+	"go.etcd.io/bbolt"
 )
 
 var (
-	tokensBucket              = []byte("enrollment_tokens")
-	nodesBucket               = []byte("nodes")
-	auditBucket               = []byte("audit_events")
-	assignmentsBucket         = []byte("assignment_reports")
-	jobsBucket                = []byte("jobs")
-	jobsByOwnerBucket         = []byte("jobs_by_owner")
-	activeJobsBucket          = []byte("jobs_active")
-	jobsFinishedBucket        = []byte("jobs_finished")
-	jobAssignmentsBucket      = []byte("job_assignments")
-	queuePoliciesBucket       = []byte("queue_policies")
-	discoveryScansBucket      = []byte("discovery_scans")
-	discoveryCandidatesBucket = []byte("discovery_candidates")
-	buildsBucket              = []byte("builds")
-	buildSettingsBucket       = []byte("build_settings")
-	apiTokensBucket           = []byte("api_tokens")
-	apiTokenDigestsBucket     = []byte("api_token_digests")
-	usersBucket               = []byte("users")
-	usernamesBucket           = []byte("usernames")
-	userGroupsBucket          = []byte("user_groups")
-	accessSettingsBucket      = []byte("access_settings")
-	clusterSettingsBucket     = []byte("cluster_settings")
-	hostHealthBucket          = []byte("host_health")
-	systemEventsBucket        = []byte("system_events")
-	bmcActionsBucket          = []byte("bmc_actions")
-	sharedSpacesBucket        = []byte("shared_spaces")
-	jobTemplatesBucket        = []byte("job_templates")
-	usageDailyBucket          = []byte("usage_daily")
-	billingRatesBucket        = []byte("billing_rates")
-	schemaMetadataBucket      = []byte("schema_metadata")
+	tokensBucket                = []byte("enrollment_tokens")
+	nodesBucket                 = []byte("nodes")
+	auditBucket                 = []byte("audit_events")
+	assignmentsBucket           = []byte("assignment_reports")
+	jobsBucket                  = []byte("jobs")
+	jobsByOwnerBucket           = []byte("jobs_by_owner")
+	activeJobsBucket            = []byte("jobs_active")
+	jobsFinishedBucket          = []byte("jobs_finished")
+	jobAssignmentsBucket        = []byte("job_assignments")
+	queuePoliciesBucket         = []byte("queue_policies")
+	discoveryScansBucket        = []byte("discovery_scans")
+	discoveryCandidatesBucket   = []byte("discovery_candidates")
+	buildsBucket                = []byte("builds")
+	buildSettingsBucket         = []byte("build_settings")
+	apiTokensBucket             = []byte("api_tokens")
+	apiTokenDigestsBucket       = []byte("api_token_digests")
+	usersBucket                 = []byte("users")
+	usernamesBucket             = []byte("usernames")
+	userGroupsBucket            = []byte("user_groups")
+	accessSettingsBucket        = []byte("access_settings")
+	clusterSettingsBucket       = []byte("cluster_settings")
+	hostHealthBucket            = []byte("host_health")
+	systemEventsBucket          = []byte("system_events")
+	bmcActionsBucket            = []byte("bmc_actions")
+	sharedSpacesBucket          = []byte("shared_spaces")
+	jobTemplatesBucket          = []byte("job_templates")
+	usageHourlyBucket           = []byte("usage_hourly")
+	usageDailyBucket            = []byte("usage_daily")
+	billingRatesBucket          = []byte("billing_rates")
+	schemaMetadataBucket        = []byte("schema_metadata")
+	interactiveIdentitiesBucket = []byte("interactive_identities")
+	interactiveUsageBucket      = []byte("interactive_usage")
+	interactiveWorkspacesBucket = []byte("interactive_workspaces")
 )
 
 const currentSchemaVersion = "1"
 
+func (store *Store) FleetRevisions() fleetrevision.Source { return &store.fleet }
+
 type Store struct {
+	fleet    fleetrevision.Counters
 	database *bbolt.DB
 }
 
@@ -64,10 +71,20 @@ type nodeRecord struct {
 }
 
 func Open(path string) (*Store, error) {
+	return open(path, &bbolt.Options{Timeout: 2 * time.Second, FileSizeLimit: stateFileLimit})
+}
+
+// OpenExternalCache opens a replica of the PostgreSQL state image. Its
+// authoritative history and capacity are managed by the external backend.
+func OpenExternalCache(path string) (*Store, error) {
+	return open(path, &bbolt.Options{Timeout: 2 * time.Second})
+}
+
+func open(path string, options *bbolt.Options) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
-	database, err := bbolt.Open(path, 0o600, &bbolt.Options{Timeout: 2 * time.Second})
+	database, err := bbolt.Open(path, 0o600, options)
 	if err != nil {
 		return nil, err
 	}
@@ -87,11 +104,30 @@ func Open(path string) (*Store, error) {
 			discoveryScansBucket, discoveryCandidatesBucket,
 			buildsBucket, buildSettingsBucket, apiTokensBucket, apiTokenDigestsBucket, usersBucket, usernamesBucket,
 			userGroupsBucket, accessSettingsBucket, clusterSettingsBucket, hostHealthBucket, systemEventsBucket, bmcActionsBucket, sharedSpacesBucket, jobTemplatesBucket, schemaMetadataBucket,
-			usageDailyBucket, billingRatesBucket,
+			usageDailyBucket, usageHourlyBucket, billingRatesBucket, sharedStoragePoints, sharedStorageHistory, mailOutbox, mailReceipts, mailChallenges, mailBroadcasts,
+			interactiveIdentitiesBucket, interactiveUsageBucket, interactiveWorkspacesBucket,
 		} {
 			if _, err := transaction.CreateBucketIfNotExists(bucket); err != nil {
 				return err
 			}
+		}
+		if err := ensureSoftwareIndex(transaction); err != nil {
+			return err
+		}
+		if err := ensureJobUsageIndexes(transaction); err != nil {
+			return err
+		}
+		if err := openTariffBoundaries(transaction); err != nil {
+			return err
+		}
+		if err := ensureUsageIndex(transaction); err != nil {
+			return err
+		}
+		if err := ensureLogRetention(transaction); err != nil {
+			return err
+		}
+		if err := backfillComputeUIDs(transaction); err != nil {
+			return err
 		}
 		metadata := transaction.Bucket(schemaMetadataBucket)
 		version := metadata.Get([]byte("version"))
@@ -101,10 +137,16 @@ func Open(path string) (*Store, error) {
 			}
 			return backfillJobIndexes(transaction)
 		}
-		if string(version) != currentSchemaVersion {
+		if string(version) != currentSchemaVersion && string(version) != "2" && string(version) != "3" && string(version) != "4" && string(version) != archiveSchema {
 			return errors.New("unsupported control-plane schema version " + string(version))
 		}
-		return backfillJobIndexes(transaction)
+		if err := backfillJobIndexes(transaction); err != nil {
+			return err
+		}
+		if string(version) == "3" {
+			return migrateInteractiveWorkspaceReservations(transaction)
+		}
+		return nil
 	}); err != nil {
 		_ = database.Close()
 		return nil, err
@@ -191,6 +233,7 @@ func (store *Store) EnrollNode(ctx context.Context, tokenID, secretHash string, 
 		if err := tokenBucket.Put([]byte(tokenID), updatedToken); err != nil {
 			return err
 		}
+		transaction.OnCommit(func() { store.fleet.Changed(node.ID) })
 		return nodeBucket.Put([]byte(node.ID), encodedNode)
 	})
 	return consumed, err
@@ -273,7 +316,7 @@ func (store *Store) UpdateNode(ctx context.Context, id string, update func(*doma
 				return err
 			}
 			key := audit.OccurredAt.UTC().Format("20060102T150405.000000000Z") + "_" + audit.ID
-			if err := transaction.Bucket(auditBucket).Put([]byte(key), encodedAudit); err != nil {
+			if err := storeAuditRow(transaction, []byte(key), encodedAudit); err != nil {
 				return err
 			}
 		}
@@ -290,17 +333,11 @@ func (store *Store) ListAuditEvents(ctx context.Context, limit int) ([]domain.Au
 	if limit <= 0 || limit > 1000 {
 		limit = 100
 	}
-	events := make([]domain.AuditEvent, 0, limit)
-	err := store.database.View(func(transaction *bbolt.Tx) error {
-		cursor := transaction.Bucket(auditBucket).Cursor()
-		for key, encoded := cursor.Last(); key != nil && len(events) < limit; key, encoded = cursor.Prev() {
-			var event domain.AuditEvent
-			if err := json.Unmarshal(encoded, &event); err != nil {
-				return err
-			}
-			events = append(events, event)
-		}
-		return nil
+	var events []domain.AuditEvent
+	err := store.database.View(func(tx *bbolt.Tx) error {
+		var err error
+		events, err = listAuditHistory(ctx, tx, limit)
+		return err
 	})
 	return events, err
 }
@@ -319,8 +356,10 @@ func (store *Store) UpsertAssignmentReport(ctx context.Context, report domain.As
 		return err
 	}
 	return store.database.Update(func(transaction *bbolt.Tx) error {
-		_, err := upsertAssignmentReport(transaction, report)
-		return err
+		if _, err := upsertAssignmentReport(transaction, report); err != nil {
+			return err
+		}
+		return applyLogBudget(transaction)
 	})
 }
 

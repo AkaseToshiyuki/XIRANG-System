@@ -4,7 +4,7 @@ import "time"
 
 type HealthSource struct {
 	Name          string `json:"name"`
-	Status        string `json:"status"` // available, unavailable, disabled, partial
+	Status        string `json:"status"` // available, unavailable, disabled, partial, not_applicable
 	Message       string `json:"message,omitempty"`
 	WindowSeconds int64  `json:"windowSeconds,omitempty"`
 	Limit         int    `json:"limit,omitempty"`

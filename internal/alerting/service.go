@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/xirang-grid/xirang/internal/domain"
+	"github.com/xirang-grid/xirang/internal/networkhealth"
 )
 
 var (
@@ -25,6 +26,7 @@ type Repository interface {
 	Get(context.Context, string) (domain.Alert, error)
 	Put(context.Context, domain.Alert) error
 	PutTransition(context.Context, domain.Alert) error
+	PutBatch(context.Context, []domain.Alert, bool) error
 	Delete(context.Context, string) error
 	Close() error
 }
@@ -83,9 +85,23 @@ func (service *Service) Evaluate(ctx context.Context, snapshot domain.TopologySn
 		}
 	}
 	seen := make(map[string]struct{})
-	for _, signal := range topologySignals(snapshot) {
+	for _, signal := range topologySignals(snapshot, now) {
+		at := signal.observedAt
 		seen[signal.fingerprint] = struct{}{}
 		alert, exists := current[signal.fingerprint]
+		if exists && !at.After(alert.LastObservedAt) {
+			continue
+		}
+		if exists && at.Sub(alert.LastObservedAt) > networkhealth.ProbeMaxAge {
+			alert.HealthySince = nil
+			if alert.Status == domain.AlertStatusPending {
+				if err := service.repository.Delete(ctx, alert.ID); err != nil {
+					return nil, err
+				}
+				delete(current, signal.fingerprint)
+				exists = false
+			}
+		}
 		if signal.health == "healthy" {
 			if !exists {
 				continue
@@ -97,13 +113,13 @@ func (service *Service) Evaluate(ctx context.Context, snapshot domain.TopologySn
 				delete(current, signal.fingerprint)
 				continue
 			}
-			alert.LastObservedAt = now
+			alert.LastObservedAt = at
 			alert.ObservedHealth = signal.health
 			if alert.HealthySince == nil {
-				alert.HealthySince = timePointer(now)
+				alert.HealthySince = timePointer(at)
 			}
 			publish := false
-			if now.Sub(*alert.HealthySince) >= resolveAfter {
+			if at.Sub(*alert.HealthySince) >= resolveAfter {
 				alert.Status = domain.AlertStatusResolved
 				alert.ResolvedAt = timePointer(now)
 				publish = true
@@ -120,21 +136,24 @@ func (service *Service) Evaluate(ctx context.Context, snapshot domain.TopologySn
 		}
 		publish := false
 		if !exists {
-			alert = newPendingAlert(signal, now)
+			alert = newPendingAlert(signal, at)
 			current[signal.fingerprint] = alert
 		} else {
 			previousSeverity := alert.Severity
 			previousHealth := alert.ObservedHealth
-			alert.LastObservedAt = now
+			alert.LastObservedAt = at
 			alert.HealthySince = nil
 			applySignal(&alert, signal)
-			if alert.Status == domain.AlertStatusIgnored && severityPriority(alert.Severity) > severityPriority(previousSeverity) {
-				reopenAlert(&alert, now)
-			}
 			alert.Revision++
 			publish = alert.Status != domain.AlertStatusPending && alert.Status != domain.AlertStatusIgnored && (alert.Severity != previousSeverity || alert.ObservedHealth != previousHealth)
 		}
-		if alert.Status == domain.AlertStatusPending && now.Sub(alert.FirstObservedAt) >= triggerAfter {
+		if alert.Status != domain.AlertStatusIgnored {
+			if ignored, ok := ignoredPeer(alerts, alert); ok {
+				inheritIgnore(&alert, ignored)
+				publish = true
+			}
+		}
+		if alert.Status == domain.AlertStatusPending && at.Sub(alert.FirstObservedAt) >= triggerAfter {
 			alert.Status = domain.AlertStatusFiring
 			alert.FiringAt = timePointer(now)
 			publish = true
@@ -151,10 +170,17 @@ func (service *Service) Evaluate(ctx context.Context, snapshot domain.TopologySn
 	// window. Missing telemetry is unknown rather than healthy, so it leaves
 	// visible alerts open but restarts the clock for hidden pending state.
 	for fingerprint, alert := range current {
-		if alert.Status != domain.AlertStatusPending {
+		if _, observed := seen[fingerprint]; observed {
 			continue
 		}
-		if _, observed := seen[fingerprint]; observed {
+		if alert.Status != domain.AlertStatusPending {
+			if alert.Kind == "interface_health" && alert.HealthySince != nil {
+				alert.HealthySince = nil
+				alert.Revision++
+				if err := service.persist(ctx, &alert, false); err != nil {
+					return nil, err
+				}
+			}
 			continue
 		}
 		if err := service.repository.Delete(ctx, alert.ID); err != nil {
@@ -205,9 +231,8 @@ func (service *Service) ReportCondition(ctx context.Context, fingerprint, kind, 
 		transition = alert.Kind != kind || alert.SourceNodeID != nodeID ||
 			alert.Severity != severity || alert.Summary != summary
 		if alert.Status == domain.AlertStatusIgnored {
-			// Changing counters in a summary is still the same ignored incident.
-			// A more severe condition, or a different source, requires action.
-			transition = alert.Kind != kind || alert.SourceNodeID != nodeID || severityPriority(severity) > severityPriority(alert.Severity)
+			// Values and severity can fluctuate within the reviewed problem type.
+			transition = alert.Kind != kind || alert.SourceNodeID != nodeID
 			if transition {
 				reopenAlert(&alert, now)
 			}
@@ -217,6 +242,12 @@ func (service *Service) ReportCondition(ctx context.Context, fingerprint, kind, 
 	alert.LastObservedAt, alert.ObservedHealth = now, "unhealthy"
 	alert.Kind, alert.SourceNodeID = kind, nodeID
 	alert.Severity, alert.Summary = severity, summary
+	if alert.Status != domain.AlertStatusIgnored {
+		if ignored, ok := ignoredPeer(alerts, alert); ok {
+			inheritIgnore(&alert, ignored)
+			transition = true
+		}
+	}
 	if err := service.persist(ctx, &alert, transition); err != nil {
 		return domain.Alert{}, err
 	}
@@ -312,8 +343,9 @@ func (service *Service) Acknowledge(ctx context.Context, id, actor string) (doma
 	return alert, nil
 }
 
-// Ignore records an operator's decision for the current incident. Observations
-// and automatic recovery continue; it does not claim the condition was repaired.
+// Ignore records the decision for all unresolved alerts of this type on this
+// node, atomically. Observations and automatic recovery continue. Node-less
+// alerts remain individual decisions, never a cluster-wide type suppression.
 func (service *Service) Ignore(ctx context.Context, id, actor string, expectedRevision uint64) (domain.Alert, error) {
 	service.mu.Lock()
 	defer service.mu.Unlock()
@@ -333,27 +365,59 @@ func (service *Service) Ignore(ctx context.Context, id, actor string, expectedRe
 	if alert.Status != domain.AlertStatusFiring && alert.Status != domain.AlertStatusAcknowledged {
 		return domain.Alert{}, ErrInvalidState
 	}
-	now := service.now().UTC()
-	if alert.AcknowledgedAt == nil {
-		alert.AcknowledgedAt, alert.AcknowledgedBy = timePointer(now), actor
-	}
-	alert.Status, alert.IgnoredAt, alert.IgnoredBy = domain.AlertStatusIgnored, timePointer(now), actor
-	alert.Revision++
-	if err := service.persist(ctx, &alert, true); err != nil {
+	peers, err := service.repository.List(ctx)
+	if err != nil {
 		return domain.Alert{}, err
 	}
-	service.publish(alert)
+	now := service.now().UTC()
+	changed := make([]domain.Alert, 0)
+	for _, peer := range peers {
+		if !sameIgnoreGroup(alert, peer) || peer.Status == domain.AlertStatusResolved || peer.Status == domain.AlertStatusIgnored {
+			continue
+		}
+		if peer.AcknowledgedAt == nil {
+			peer.AcknowledgedAt, peer.AcknowledgedBy = timePointer(now), actor
+		}
+		peer.Status, peer.IgnoredAt, peer.IgnoredBy = domain.AlertStatusIgnored, timePointer(now), actor
+		peer.Revision++
+		peer.StateRevision = peer.Revision
+		changed = append(changed, peer)
+	}
+	if err := service.repository.PutBatch(ctx, changed, service.config.RecordTransitions); err != nil {
+		return domain.Alert{}, err
+	}
+	for _, peer := range changed {
+		service.publish(peer)
+		if peer.ID == id {
+			alert = peer
+		}
+	}
 	return alert, nil
 }
 
-func severityPriority(severity domain.AlertSeverity) int {
-	switch severity {
-	case domain.AlertSeverityCritical:
-		return 2
-	case domain.AlertSeverityWarning:
-		return 1
-	default:
-		return 0
+func sameIgnoreGroup(left, right domain.Alert) bool {
+	if left.SourceNodeID == "" || right.SourceNodeID == "" || left.Kind == "" || right.Kind == "" {
+		return left.ID == right.ID
+	}
+	return left.SourceNodeID == right.SourceNodeID && left.Kind == right.Kind
+}
+
+func ignoredPeer(alerts []domain.Alert, alert domain.Alert) (domain.Alert, bool) {
+	var peer domain.Alert
+	for _, candidate := range alerts {
+		if candidate.Status == domain.AlertStatusIgnored && sameIgnoreGroup(alert, candidate) &&
+			(peer.ID == "" || candidate.ID < peer.ID) {
+			peer = candidate
+		}
+	}
+	return peer, peer.ID != ""
+}
+
+func inheritIgnore(alert *domain.Alert, peer domain.Alert) {
+	alert.Status = domain.AlertStatusIgnored
+	alert.IgnoredAt, alert.IgnoredBy = peer.IgnoredAt, peer.IgnoredBy
+	if alert.AcknowledgedAt == nil {
+		alert.AcknowledgedAt, alert.AcknowledgedBy = peer.AcknowledgedAt, peer.AcknowledgedBy
 	}
 }
 
@@ -410,6 +474,7 @@ func (service *Service) persist(ctx context.Context, alert *domain.Alert, transi
 }
 
 type interfaceSignal struct {
+	observedAt              time.Time
 	fingerprint             string
 	nodeID                  string
 	interfaceName           string
@@ -420,20 +485,24 @@ type interfaceSignal struct {
 	dropRatio               float64
 }
 
-func topologySignals(snapshot domain.TopologySnapshot) []interfaceSignal {
+func topologySignals(snapshot domain.TopologySnapshot, now time.Time) []interfaceSignal {
 	signals := map[string]interfaceSignal{}
 	for _, edge := range snapshot.Edges {
-		if edge.SourceID == "" || edge.SourceInterface == "" || edge.Health == "" {
+		at := edge.ObservedAt
+		if edge.Type != "probe" && edge.CounterObservedAt != nil {
+			at = *edge.CounterObservedAt
+		}
+		if edge.SourceID == "" || edge.SourceInterface == "" || healthPriority(edge.Health) == 0 || !networkhealth.FreshObservation(at, now) {
 			continue
 		}
 		fingerprint := interfaceFingerprint(edge.SourceID, edge.SourceInterface)
 		signal := interfaceSignal{
-			fingerprint: fingerprint, nodeID: edge.SourceID, interfaceName: edge.SourceInterface,
+			observedAt: at, fingerprint: fingerprint, nodeID: edge.SourceID, interfaceName: edge.SourceInterface,
 			health: edge.Health, observedBits: edge.ObservedBits,
 			droppedPacketsPerSecond: edge.DroppedPacketsPerSecond, errorPacketsPerSecond: edge.ErrorPacketsPerSecond,
 			dropRatio: edge.DropRatio,
 		}
-		if existing, ok := signals[fingerprint]; !ok || healthPriority(signal.health) > healthPriority(existing.health) {
+		if existing, ok := signals[fingerprint]; !ok || healthPriority(signal.health) > healthPriority(existing.health) || signal.health == existing.health && signal.observedAt.After(existing.observedAt) {
 			signals[fingerprint] = signal
 		}
 	}

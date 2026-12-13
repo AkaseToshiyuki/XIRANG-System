@@ -10,10 +10,13 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	xirangv1 "github.com/xirang-grid/xirang/gen/xirang/v1"
 	"github.com/xirang-grid/xirang/internal/domain"
@@ -288,6 +291,24 @@ func (service *Service) Reject(ctx context.Context, id string) (domain.Node, err
 	}, audit)
 }
 
+// SetNodeDisplayName changes presentation metadata only; the Agent hostname,
+// node identity, certificates and scheduling configuration remain unchanged.
+func (service *Service) SetNodeDisplayName(ctx context.Context, id, name string, actor domain.Principal) (domain.Node, error) {
+	if !utf8.ValidString(name) || utf8.RuneCountInString(name) > 80 || strings.ContainsFunc(name, func(r rune) bool { return unicode.IsControl(r) || r == '\u2028' || r == '\u2029' }) {
+		return domain.Node{}, ErrInvalidRequest
+	}
+	name = strings.TrimSpace(name)
+	audit, err := service.auditEvent(actor.Subject, actor.AuthMethod, "node.display_name_updated", id, map[string]string{"displayName": name})
+	if err != nil {
+		return domain.Node{}, err
+	}
+	return service.updateNode(ctx, id, func(node *domain.Node) error {
+		node.DisplayName = name
+		node.UpdatedAt = service.now().UTC()
+		return nil
+	}, audit)
+}
+
 func (service *Service) SetNodeTaints(ctx context.Context, id string, taints []domain.Taint) (domain.Node, error) {
 	if len(taints) > 64 {
 		return domain.Node{}, ErrInvalidRequest
@@ -541,7 +562,7 @@ func (service *Service) RequestNodeMode(ctx context.Context, id string, desired 
 		return domain.Node{}, err
 	}
 	return service.updateNode(ctx, id, func(node *domain.Node) error {
-		if node.CertificateRevokedAt != nil || node.PendingModeCommandID != "" || !domain.CanTransitionNode(node.Status, desired) {
+		if node.CertificateRevokedAt != nil || node.PendingModeCommandID != "" || !validModeTransition(node.Status, desired, commandID) {
 			return ErrInvalidState
 		}
 		node.DesiredStatus = desired
@@ -549,6 +570,10 @@ func (service *Service) RequestNodeMode(ctx context.Context, id string, desired 
 		node.UpdatedAt = now
 		return nil
 	}, audit)
+}
+
+func validModeTransition(from, to domain.NodeStatus, commandID string) bool {
+	return domain.CanTransitionNode(from, to) || from == domain.NodeStatusDraining && to == from && (domain.MaintenanceCommandRevision(commandID) != 0 || strings.HasPrefix(commandID, domain.MaintenanceRestorePrefix))
 }
 
 func (service *Service) ConfirmNodeMode(ctx context.Context, id, commandID string, accepted bool, reason string) (domain.Node, error) {
@@ -577,10 +602,14 @@ func (service *Service) ConfirmNodeMode(ctx context.Context, id, commandID strin
 			return ErrInvalidState
 		}
 		if accepted {
-			if !domain.CanTransitionNode(node.Status, node.DesiredStatus) {
+			if !validModeTransition(node.Status, node.DesiredStatus, commandID) {
 				return ErrInvalidState
 			}
 			node.Status = node.DesiredStatus
+			node.MaintenanceDrainRevision = 0
+			if node.Status == domain.NodeStatusDraining && slices.Contains(node.Capabilities, domain.MaintenanceDrainCapability) {
+				node.MaintenanceDrainRevision = domain.MaintenanceCommandRevision(commandID)
+			}
 		}
 		node.DesiredStatus = ""
 		node.PendingModeCommandID = ""
@@ -693,6 +722,10 @@ func (service *Service) Heartbeat(ctx context.Context, id, certificateSerial str
 }
 
 func (service *Service) HeartbeatWithMode(ctx context.Context, id, certificateSerial string, reportedMode domain.NodeStatus) (domain.Node, error) {
+	return service.HeartbeatWithPlacement(ctx, id, certificateSerial, reportedMode, nil)
+}
+
+func (service *Service) HeartbeatWithPlacement(ctx context.Context, id, certificateSerial string, reportedMode domain.NodeStatus, placement *domain.CPUPlacement) (domain.Node, error) {
 	if reportedMode != "" && reportedMode != domain.NodeStatusReady && reportedMode != domain.NodeStatusCordoned && reportedMode != domain.NodeStatusDraining {
 		return domain.Node{}, fmt.Errorf("%w: invalid reported node mode", ErrInvalidRequest)
 	}
@@ -726,9 +759,15 @@ func (service *Service) HeartbeatWithMode(ctx context.Context, id, certificateSe
 		}
 		node.LastSeenAt = now
 		node.UpdatedAt = now
+		if placement != nil {
+			node.CPUPlacement = placement
+		}
 		if reportedMode != "" && node.PendingModeCommandID == "" {
 			switch node.Status {
 			case domain.NodeStatusReady, domain.NodeStatusCordoned, domain.NodeStatusDraining, domain.NodeStatusUnreachable, domain.NodeStatusOffline:
+				if node.Status != reportedMode || reportedMode != domain.NodeStatusDraining {
+					node.MaintenanceDrainRevision = 0
+				}
 				node.Status = reportedMode
 			}
 		}
@@ -772,6 +811,7 @@ func (service *Service) ReconcileStaleNodes(ctx context.Context, unreachableAfte
 				return ErrConflict
 			}
 			node.Status = target
+			node.MaintenanceDrainRevision = 0
 			node.UpdatedAt = now
 			return nil
 		}, audit)
@@ -834,6 +874,7 @@ func (service *Service) RevokeCertificate(ctx context.Context, id string) (domai
 		node.CertificateRevokedAt = &now
 		node.PendingCertificateSerial = ""
 		node.PendingCertificateNotAfter = nil
+		node.MaintenanceDrainRevision = 0
 		node.UpdatedAt = now
 		switch node.Status {
 		case domain.NodeStatusPendingApproval, domain.NodeStatusEnrolling, domain.NodeStatusDiscovered:
@@ -864,6 +905,7 @@ func (service *Service) RemoveNode(ctx context.Context, id string) (domain.Node,
 		}
 		node.Status = domain.NodeStatusRemoved
 		node.DesiredStatus = ""
+		node.MaintenanceDrainRevision = 0
 		node.PendingModeCommandID = ""
 		node.PendingManagementCommandID = ""
 		node.DesiredManagementPanel = nil
@@ -921,6 +963,9 @@ func (service *Service) ReportCapabilities(ctx context.Context, nodeID string, c
 	}
 	_, err := service.updateNode(ctx, nodeID, func(node *domain.Node) error {
 		node.Capabilities = cloned
+		if !slices.Contains(cloned, domain.MaintenanceDrainCapability) {
+			node.MaintenanceDrainRevision = 0
+		}
 		node.UpdatedAt = service.now().UTC()
 		return nil
 	}, nil)
@@ -1191,4 +1236,11 @@ func randomText(reader io.Reader, size int) (string, error) {
 		return "", fmt.Errorf("generate secure random value: %w", err)
 	}
 	return base64.RawURLEncoding.EncodeToString(buffer), nil
+}
+
+func (service *Service) ReportInteractiveResources(ctx context.Context, nodeID string, inventory domain.InteractiveInventory) (domain.Node, error) {
+	if nodeID == "" || inventory.Validate() != nil || inventory.ObservedAt.After(service.now().Add(time.Minute)) || service.now().Sub(inventory.ObservedAt) > 2*time.Minute {
+		return domain.Node{}, ErrInvalidRequest
+	}
+	return service.updateNode(ctx, nodeID, func(node *domain.Node) error { node.InteractiveResources = &inventory; return nil }, nil)
 }

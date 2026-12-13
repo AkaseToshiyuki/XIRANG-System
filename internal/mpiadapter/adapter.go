@@ -1,6 +1,6 @@
 // Package mpiadapter provides a fail-closed vendor adapter shim. It does not
-// impersonate PMIx or PMI: an administrator must configure a separately
-// certified backend that owns the vendor process-manager integration.
+// impersonate PMIx or PMI: it uses a supported process manager or an
+// explicitly configured site backend.
 package mpiadapter
 
 import (
@@ -35,6 +35,8 @@ type allocationManifest struct {
 	PrimaryAddress   string `json:"primaryAddress"`
 	Hosts            []struct {
 		NodeID           string `json:"nodeId"`
+		WireNodeID       string `json:"node_id"`
+		WireInterface    string `json:"network_interface"`
 		Hostname         string `json:"hostname"`
 		Address          string `json:"address"`
 		NetworkInterface string `json:"networkInterface"`
@@ -53,11 +55,19 @@ func Runtime(program string) (string, error) {
 }
 
 func Run(program string, arguments []string) error {
+	if len(arguments) > 0 && (arguments[0] == "--xirang-rsh" || arguments[0] == "--xirang-rank") {
+		return helper(arguments)
+	}
 	runtime, err := Runtime(program)
 	if err != nil {
 		return err
 	}
-	backend, err := certifiedBackend(runtime)
+	var backend string
+	if Managed(runtime) {
+		err = checkManager(runtime)
+	} else {
+		backend, err = certifiedBackend(runtime)
+	}
 	if err != nil {
 		return err
 	}
@@ -67,6 +77,9 @@ func Run(program string, arguments []string) error {
 	}
 	if err := validateInvocation(runtime, arguments); err != nil {
 		return err
+	}
+	if Managed(runtime) {
+		return launchManaged(arguments)
 	}
 	return syscall.Exec(backend, append([]string{backend}, arguments...), os.Environ())
 }

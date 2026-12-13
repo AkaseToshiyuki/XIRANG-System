@@ -2,6 +2,7 @@ package agent
 
 import (
 	"bufio"
+	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/json"
@@ -15,6 +16,8 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/xirang-grid/xirang/internal/domain"
+	"github.com/xirang-grid/xirang/internal/ownerstorage"
 	"golang.org/x/sys/unix"
 )
 
@@ -44,11 +47,57 @@ type projectQuota struct {
 	Padding                                                              [4]byte
 }
 
+func writeSharedCapacity(output io.Writer, id, path string, ownerRoot *os.File) error {
+	if id == domain.BuildSpaceID && ownerRoot != nil {
+		return errors.New("the Build volume requires its separately registered root")
+	}
+	statistics, backing, err := sharedFilesystemStatistics(path)
+	if err != nil {
+		return err
+	}
+	blockSize := uint64(statistics.Bsize)
+	total := statistics.Blocks * blockSize
+	available := statistics.Bavail * blockSize
+	observation := inspectSharedQuota(id, path, ownerRoot)
+	used := observation.AllocatedBytes
+	if ownerRoot == nil {
+		used, err = directoryUsedBytes(path)
+	} else if observation.Status != "enforced" && observation.Status != "unlimited" {
+		return fmt.Errorf("owner project accounting unavailable (status %s): %s", observation.Status, observation.Error)
+	}
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(output).Encode(struct {
+		UsedBytes              uint64                          `json:"usedBytes"`
+		AvailableBytes         uint64                          `json:"availableBytes"`
+		TotalBytes             uint64                          `json:"totalBytes"`
+		DirectoryUsageMeasured bool                            `json:"directoryUsageMeasured"`
+		BackingFilesystem      *domain.SharedBackingFilesystem `json:"backingFilesystem,omitempty"`
+		sharedQuotaObservation
+	}{used, available, total, ownerRoot == nil, backing, observation})
+}
+
+func ownerDirectoryBytes(ctx context.Context, id string, root *os.File) (uint64, error) {
+	claim, err := loadBuildClaim(buildRegistry)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return 0, err
+	}
+	if claim.LegacyOwnerID != id {
+		return directoryFileBytes(ctx, root, "")
+	}
+	if err := verifyBuildSource(domain.BuildSpaceID, claim.SourcePath); err != nil {
+		return 0, err
+	}
+	return directoryFileBytes(ctx, root, "Build")
+}
+
 type sharedQuotaObservation struct {
 	Status         string `json:"quotaStatus"`
 	LimitBytes     uint64 `json:"quotaEnforcedBytes"`
 	AllocatedBytes uint64 `json:"quotaAllocatedBytes"`
 	Error          string `json:"quotaError,omitempty"`
+	SharedWith     string `json:"quotaSharedWith,omitempty"`
 }
 
 type sharedQuotaRecord struct {
@@ -159,16 +208,27 @@ func recordMatchesRoot(record sharedQuotaRecord, path string, stat unix.Stat_t, 
 	return record.Path == path && deviceMatches && record.Inode == stat.Ino
 }
 
-func inspectSharedQuota(id, path string) sharedQuotaObservation {
+func inspectSharedQuota(id, path string, ownerRoot *os.File) sharedQuotaObservation {
 	observation := sharedQuotaObservation{Status: "unknown"}
-	directory, err := openSharedDirectory(path, "")
+	directory, err := openProjectDirectory(id, path)
 	if err != nil {
 		observation.Error = err.Error()
 		return observation
 	}
 	defer directory.Close()
 	fd := int(directory.Fd())
-	if err := projectQuotaAvailable(fd); err != nil {
+	quotaFD := fd
+	if ownerRoot != nil {
+		// The registered service directory may be frozen read-only at cutover.
+		// Linux quota queries can require a writable mount of the same filesystem.
+		var service, owner unix.Stat_t
+		quotaFD = int(ownerRoot.Fd())
+		if unix.Fstat(fd, &service) != nil || unix.Fstat(quotaFD, &owner) != nil || service.Dev != owner.Dev {
+			observation.Error = "owner and service directories must be on the same filesystem"
+			return observation
+		}
+	}
+	if err := projectQuotaAvailable(quotaFD); err != nil {
 		observation.Status, observation.Error = "unsupported", err.Error()
 		return observation
 	}
@@ -178,9 +238,14 @@ func inspectSharedQuota(id, path string) sharedQuotaObservation {
 		return observation
 	}
 	record, err := readSharedQuotaRecord(quotaRegistry, id)
-	if errors.Is(err, os.ErrNotExist) && attributes.ProjectID == 0 {
-		observation.Status = "available"
-		return observation
+	if errors.Is(err, os.ErrNotExist) {
+		if attributes.ProjectID == 0 {
+			observation.Status = "available"
+			return observation
+		}
+		if id == domain.BuildSpaceID {
+			return inspectSharedBuildProject(path, fd, attributes)
+		}
 	}
 	var stat unix.Stat_t
 	filesystemID, identityErr := quotaFilesystemID(fd)
@@ -188,7 +253,7 @@ func inspectSharedQuota(id, path string) sharedQuotaObservation {
 		observation.Error = "directory project is unmanaged, incomplete, or no longer matches its quota record"
 		return observation
 	}
-	quota, err := readProjectQuota(fd, record.ProjectID)
+	quota, err := readProjectQuota(quotaFD, record.ProjectID)
 	if err != nil {
 		observation.Error = err.Error()
 		return observation
@@ -200,24 +265,89 @@ func inspectSharedQuota(id, path string) sharedQuotaObservation {
 	return observation
 }
 
+var errBuildProjectOccupied = errors.New("the Build directory already belongs to another quota project; a separate limit would change that project's accounting")
+
+func openSharedOwnerQuotaRoot(id, path, generation string) (*os.File, error) {
+	v := domain.OwnerVolume{SpaceID: id, Generation: generation, Source: true, LegacySourcePath: path}
+	if err := ownerstorage.VerifyMount(v); err != nil {
+		return nil, err
+	}
+	root, err := openSharedDirectory("/", strings.TrimPrefix(ownerstorage.MountPath(id), "/"))
+	if err != nil {
+		return nil, err
+	}
+	if err := verifyOwnerProject(v, root); err != nil {
+		root.Close()
+		return nil, err
+	}
+	return root, nil
+}
+
+func inspectSharedBuildProject(path string, buildFD int, attributes projectAttributes) sharedQuotaObservation {
+	unavailable := sharedQuotaObservation{Status: "unsupported", Error: errBuildProjectOccupied.Error()}
+	claim, err := loadBuildClaim(buildRegistry)
+	if err != nil || claim.SpaceID != domain.BuildSpaceID || !claim.Source || claim.SourcePath != path ||
+		!safeMountID(claim.LegacyOwnerID) || claim.LegacyOwnerID == domain.BuildSpaceID || attributes.Flags&projectInherit == 0 {
+		return unavailable
+	}
+	parent, err := readSharedQuotaRecord(quotaRegistry, claim.LegacyOwnerID)
+	if err != nil || !parent.Complete || parent.ProjectID != attributes.ProjectID {
+		return unavailable
+	}
+	ownerRoot, err := openSharedOwnerQuotaRoot(claim.LegacyOwnerID, parent.Path, claim.LegacyGeneration)
+	if err != nil {
+		return unavailable
+	}
+	defer ownerRoot.Close()
+	ownerFD := int(ownerRoot.Fd())
+	legacy, err := openSharedAt(ownerFD, "Build", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC)
+	if err != nil {
+		return unavailable
+	}
+	defer unix.Close(legacy)
+	var build, backing unix.Stat_t
+	if unix.Fstat(buildFD, &build) != nil || unix.Fstat(legacy, &backing) != nil || build.Dev != backing.Dev || build.Ino != backing.Ino {
+		return unavailable
+	}
+	quota, err := readProjectQuota(ownerFD, parent.ProjectID)
+	if err != nil {
+		return sharedQuotaObservation{Status: "unknown", Error: err.Error()}
+	}
+	return sharedQuotaObservation{
+		Status: "shared", LimitBytes: quota.Hard * 1024, AllocatedBytes: quota.Used, SharedWith: claim.LegacyOwnerID,
+	}
+}
+
+func openProjectDirectory(id, path string) (*os.File, error) {
+	if id == domain.BuildSpaceID {
+		if !safeMountPath(path) || filepath.Base(path) != "Build" {
+			return nil, errors.New("invalid registered Build root for project quota")
+		}
+		// Keep the Build bind mount itself, but never follow a symlink on the
+		// way to it. The caller has already verified the protected claim.
+		return openSharedDirectory("/", strings.TrimPrefix(path, "/"))
+	}
+	return openSharedDirectory(path, "")
+}
+
 // sharedFilesystemStatistics reads the filesystem's root, not the project
 // directory: project-aware statfs may otherwise report the quota as disk size.
 // File-backed loop filesystems are also bounded by their backing filesystem's
 // currently available space; sparse image size is not physical free capacity.
-func sharedFilesystemStatistics(path string) (unix.Statfs_t, error) {
+func sharedFilesystemStatistics(path string) (unix.Statfs_t, *domain.SharedBackingFilesystem, error) {
 	var result unix.Statfs_t
 	directory, err := openSharedDirectory(path, "")
 	if err != nil {
-		return result, err
+		return result, nil, err
 	}
 	defer directory.Close()
 	var stat unix.Stat_t
 	if err := unix.Fstat(int(directory.Fd()), &stat); err != nil {
-		return result, err
+		return result, nil, err
 	}
 	contents, err := os.ReadFile("/proc/self/mountinfo")
 	if err != nil {
-		return result, err
+		return result, nil, err
 	}
 	read := func(device uint64) (unix.Statfs_t, error) {
 		return filesystemStatisticsForDevice(string(contents), device)
@@ -270,20 +400,20 @@ func loopBackingDevice(device uint64) (uint64, bool, error) {
 	return info.Device, true, nil
 }
 
-func boundedFilesystemStatistics(device uint64, read func(uint64) (unix.Statfs_t, error), backing func(uint64) (uint64, bool, error)) (unix.Statfs_t, error) {
+func boundedFilesystemStatistics(device uint64, read func(uint64) (unix.Statfs_t, error), backing func(uint64) (uint64, bool, error)) (unix.Statfs_t, *domain.SharedBackingFilesystem, error) {
 	var result unix.Statfs_t
 	seen := map[uint64]bool{}
 	for depth := 0; depth < 8; depth++ {
 		if seen[device] {
-			return unix.Statfs_t{}, errors.New("cyclic loop backing storage")
+			return unix.Statfs_t{}, nil, errors.New("cyclic loop backing storage")
 		}
 		seen[device] = true
 		current, err := read(device)
 		if err != nil {
-			return unix.Statfs_t{}, err
+			return unix.Statfs_t{}, nil, err
 		}
 		if current.Bsize <= 0 || current.Blocks > ^uint64(0)/uint64(current.Bsize) || current.Bavail > current.Blocks || current.Bfree > current.Blocks {
-			return unix.Statfs_t{}, errors.New("invalid filesystem capacity")
+			return unix.Statfs_t{}, nil, errors.New("invalid filesystem capacity")
 		}
 		if depth == 0 {
 			result = current
@@ -295,14 +425,27 @@ func boundedFilesystemStatistics(device uint64, read func(uint64) (unix.Statfs_t
 		}
 		next, exists, err := backing(device)
 		if err != nil {
-			return unix.Statfs_t{}, err
+			return unix.Statfs_t{}, nil, err
 		}
 		if !exists {
-			return result, nil
+			// Count the same NFS superblock once on the source host, including
+			// when several file-backed volumes are hosted on that export.
+			id := fmt.Sprintf("%x:%08x%08x", current.Type, uint32(current.Fsid.Val[0]), uint32(current.Fsid.Val[1]))
+			if current.Type == unix.NFS_SUPER_MAGIC {
+				id = fmt.Sprintf("nfs:%d:%d", unix.Major(device), unix.Minor(device))
+			} else if current.Fsid.Val == [2]int32{} {
+				return result, nil, nil
+			}
+			unit := uint64(current.Bsize)
+			physical := &domain.SharedBackingFilesystem{
+				ID:             id,
+				AvailableBytes: current.Bavail * unit, TotalBytes: current.Blocks * unit,
+			}
+			return result, physical, nil
 		}
 		device = next
 	}
-	return unix.Statfs_t{}, errors.New("loop backing storage depth exceeds capacity inspection limit")
+	return unix.Statfs_t{}, nil, errors.New("loop backing storage depth exceeds capacity inspection limit")
 }
 
 func filesystemRootMount(contents string, device uint64) (string, error) {
@@ -318,16 +461,20 @@ func filesystemRootMount(contents string, device uint64) (string, error) {
 	return "", errors.New("underlying filesystem root is unavailable for disk capacity measurement")
 }
 
-func applySharedQuota(id, path string, limit uint64) error {
+func applySharedQuota(id, path string, limit uint64, ownerRoot *os.File) error {
 	if !safeMountID(id) || !safeSharedPolicyPath(path) || limit > 1<<60 || limit != 0 && (limit < 1024 || limit%1024 != 0) {
 		return errors.New("capacity limit must be zero or a positive whole number of KiB")
 	}
-	directory, err := openSharedDirectory(path, "")
+	directory, err := openProjectDirectory(id, path)
 	if err != nil {
 		return err
 	}
 	defer directory.Close()
 	fd := int(directory.Fd())
+	quotaFD := fd
+	if ownerRoot != nil {
+		quotaFD = int(ownerRoot.Fd())
+	}
 	var stat unix.Stat_t
 	if err := unix.Fstat(fd, &stat); err != nil {
 		return err
@@ -335,6 +482,33 @@ func applySharedQuota(id, path string, limit uint64) error {
 	filesystemID, err := quotaFilesystemID(fd)
 	if err != nil {
 		return err
+	}
+	deadline := time.Now().Add(20 * time.Second)
+	if id == domain.BuildSpaceID {
+		if err := projectQuotaAvailable(fd); err != nil {
+			return err
+		}
+		// Inspect an unassigned Build tree before reserving a quota record.
+		// Refuse a legacy bind that still shares the personal volume's project.
+		// Retagging its inodes would subtract their usage from that other quota.
+		if _, err := readSharedQuotaRecord(quotaRegistry, id); errors.Is(err, os.ErrNotExist) {
+			var attributes projectAttributes
+			if err := projectAttributesAt(fd, &attributes, false); err != nil {
+				return err
+			}
+			if attributes.ProjectID != 0 {
+				return errBuildProjectOccupied
+			}
+			if limit == 0 {
+				return nil
+			}
+			count := 0
+			if err := tagSharedProject(directory, stat.Dev, 0, 0, deadline, &count, 0); err != nil {
+				return err
+			}
+		} else if err != nil {
+			return err
+		}
 	}
 	// This separate lock also serializes local administrative helper calls.
 	registry, err := openOrCreateSharedDirectory(quotaRegistry)
@@ -357,7 +531,15 @@ func applySharedQuota(id, path string, limit uint64) error {
 	if recordErr == nil && !recordMatchesRoot(record, path, stat, filesystemID) {
 		return errors.New("shared directory was replaced; quota record no longer matches")
 	}
-	if err := projectQuotaAvailable(fd); err != nil {
+	if ownerRoot != nil {
+		var ownerStat unix.Stat_t
+		var ownerAttributes projectAttributes
+		if recordErr != nil || !record.Complete || unix.Fstat(quotaFD, &ownerStat) != nil || ownerStat.Dev != stat.Dev ||
+			projectAttributesAt(quotaFD, &ownerAttributes, false) != nil || ownerAttributes.ProjectID != record.ProjectID || ownerAttributes.Flags&projectInherit == 0 {
+			return errors.New("owner volume does not match the completed shared quota record")
+		}
+	}
+	if err := projectQuotaAvailable(quotaFD); err != nil {
 		// Zero is the default on an unconfigured filesystem, not a claim that
 		// a previously installed limit has been removed successfully.
 		if limit == 0 && errors.Is(recordErr, os.ErrNotExist) {
@@ -366,7 +548,7 @@ func applySharedQuota(id, path string, limit uint64) error {
 		return err
 	}
 	if limit != 0 {
-		statistics, err := sharedFilesystemStatistics(path)
+		statistics, _, err := sharedFilesystemStatistics(path)
 		if err != nil {
 			return err
 		}
@@ -380,6 +562,9 @@ func applySharedQuota(id, path string, limit uint64) error {
 	}
 	if errors.Is(recordErr, os.ErrNotExist) {
 		if attributes.ProjectID != 0 {
+			if id == domain.BuildSpaceID {
+				return errBuildProjectOccupied
+			}
 			return errors.New("directory already belongs to an unmanaged project")
 		}
 		if limit == 0 {
@@ -394,7 +579,6 @@ func applySharedQuota(id, path string, limit uint64) error {
 	// retains the protected record for an idempotent retry, without installing
 	// a new hard limit or claiming that the whole tree is enforced.
 	if !record.Complete {
-		deadline := time.Now().Add(20 * time.Second)
 		for mode := 0; mode < 3; mode++ { // inspect, assign, independently read back
 			count := 0
 			if err := tagSharedProject(directory, stat.Dev, record.ProjectID, mode, deadline, &count, 0); err != nil {
@@ -409,7 +593,7 @@ func applySharedQuota(id, path string, limit uint64) error {
 	} else if attributes.ProjectID != record.ProjectID || attributes.Flags&projectInherit == 0 {
 		return errors.New("shared directory no longer inherits its managed project quota")
 	}
-	current, err := readProjectQuota(fd, record.ProjectID)
+	current, err := readProjectQuota(quotaFD, record.ProjectID)
 	if err != nil {
 		return err
 	}
@@ -417,10 +601,10 @@ func applySharedQuota(id, path string, limit uint64) error {
 		return errors.New("capacity limit is below the directory's allocated space")
 	}
 	value := projectQuota{Hard: limit / 1024, Valid: 1} // QIF_BLIMITS, zero soft limit
-	if err := projectQuotaCall(fd, setProjectQuota, record.ProjectID, unsafe.Pointer(&value)); err != nil {
+	if err := projectQuotaCall(quotaFD, setProjectQuota, record.ProjectID, unsafe.Pointer(&value)); err != nil {
 		return err
 	}
-	actual, err := readProjectQuota(fd, record.ProjectID)
+	actual, err := readProjectQuota(quotaFD, record.ProjectID)
 	if err != nil || actual.Hard != limit/1024 || actual.Soft != 0 {
 		return errors.New("kernel quota readback did not confirm the requested capacity limit")
 	}
@@ -529,7 +713,13 @@ func tagSharedProject(file *os.File, device uint64, project uint32, mode int, de
 		for _, entry := range entries {
 			// Pin with O_PATH before opening. Reject special files without ever
 			// opening a device/FIFO, even if a writer swaps the name concurrently.
-			pinned, err := unix.Openat(fd, entry.Name(), unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+			pinned, err := unix.Openat2(fd, entry.Name(), &unix.OpenHow{
+				Flags:   unix.O_PATH | unix.O_NOFOLLOW | unix.O_CLOEXEC,
+				Resolve: unix.RESOLVE_NO_XDEV | unix.RESOLVE_NO_SYMLINKS,
+			})
+			if errors.Is(err, unix.EXDEV) {
+				return errors.New("quota initialization does not support nested filesystems or bind mounts")
+			}
 			if err != nil {
 				return err
 			}

@@ -1,8 +1,8 @@
 openapi: 3.1.0
 info:
   title: XIRANG Management API
-  version: 1.4.1
-  description: Multi-user cluster management, native-host observability, restricted discovery, resource-aware scheduling, administrator-curated job templates, shared storage, administrator terminals, native builds, RBAC, and recovery contract. The Web console and API share HTTPS port 8899 by default.
+  version: 1.7.0
+  description: Multi-user cluster management, native-host observability, restricted discovery, resource-aware scheduling, administrator-curated job templates, shared storage, user-authenticated SSH terminals, native builds, RBAC, and recovery contract. The Web console and API share HTTPS port 8899 by default.
 servers:
   - url: /api/v1
 security:
@@ -121,6 +121,45 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "409": { description: Stale revision; reload before saving }
+  /health/fleet:
+    get:
+      operationId: getFleetHealth
+      summary: Read administrator-only health snapshots for up to 32 registered nodes
+      parameters:
+        - { name: node, in: query, style: form, explode: true, required: true, schema: { type: array, minItems: 1, maxItems: 32, items: { type: string, minLength: 1, maxLength: 256 } } }
+      responses:
+        "200":
+          description: Keyed by registered node ID. A null value indicates no health report.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: { anyOf: [{ $ref: "#/components/schemas/NodeHealthSnapshot" }, { type: "null" }] }
+        "400": { description: Invalid node IDs or batch size }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /telemetry/fleet:
+    get:
+      operationId: getFleetTelemetry
+      summary: Read the latest two observations and optional hardware inventory for each node
+      parameters:
+        - { name: node, in: query, style: form, explode: true, required: true, schema: { type: array, minItems: 1, maxItems: 32, items: { type: string, minLength: 1, maxLength: 256 } } }
+        - { name: inventory, in: query, schema: { type: string, enum: ["0", "1"], default: "0" } }
+      responses:
+        "200":
+          description: Keyed by requested node ID. Observations are newest first and empty when unavailable.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties:
+                  type: object
+                  required: [observations]
+                  properties:
+                    observations: { type: array, maxItems: 2, items: { $ref: "#/components/schemas/NodeResourceObservation" } }
+                    inventory: { $ref: "#/components/schemas/NodeInventorySnapshot" }
+        "400": { description: Invalid node IDs or batch size }
+        "401": { $ref: "#/components/responses/Unauthorized" }
   /nodes/{id}/health:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string } }
@@ -190,6 +229,145 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { description: Node or related event not found }
+  /system/native-readiness:
+    get:
+      operationId: getNativeReadiness
+      summary: Check active assignments and builds before switching one node (administrator)
+      parameters:
+        - { name: nodeId, in: query, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Workload readiness for the selected node
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ready]
+                properties:
+                  ready: { type: boolean }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { description: Administrator required }
+        "404": { description: Unknown node }
+  /system/maintenance:
+    get:
+      operationId: getClusterMaintenance
+      summary: Read cluster maintenance and the latest drain observation as an administrator
+      responses:
+        "200":
+          description: Current maintenance status
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ClusterMaintenance" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    put:
+      operationId: setClusterMaintenance
+      summary: Enter maintenance or restore scheduling as an administrator
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [active, revision, confirmed]
+              properties:
+                active: { type: boolean }
+                revision: { type: integer, minimum: 0 }
+                confirmed: { type: boolean, enum: [true] }
+      responses:
+        "200":
+          description: Persisted scheduling policy, with asynchronous drain or recovery progress
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ClusterMaintenance" }
+        "400": { description: Missing confirmation or invalid request }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { description: Maintenance state changed since it was read }
+  /system/web-console:
+    get:
+      operationId: getWebConsoleStatus
+      summary: Read the active, staged and rollback Web console releases as an administrator
+      responses:
+        "200":
+          description: Local Web console update status
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WebConsoleStatus" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    post:
+      operationId: switchWebConsole
+      summary: Activate the verified staged console or roll back to the previous release
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [action, id, revision, confirmed]
+              properties:
+                action: { type: string, enum: [activate, rollback] }
+                id: { type: string, pattern: '^(installed|[a-f0-9]{64})$' }
+                revision: { type: integer, minimum: 0 }
+                confirmed: { type: boolean, const: true }
+      responses:
+        "200":
+          description: The release switch is active
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WebConsoleStatus" }
+        "400": { description: Missing confirmation or invalid request }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { description: The requested release or current revision no longer matches }
+        "503": { description: Live Web console updates are disabled }
+  /system/power-actions:
+    post:
+      operationId: requestNodePower
+      summary: Schedule a graceful restart or shutdown on an explicit set of nodes
+      description: Administrator only. Send the exact confirmed node IDs, including for an all-node selection. Repeating a request ID with the same actor, action and set returns its receipt. In a mixed batch, the active controller waits for the other nodes to acknowledge systemd scheduling.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [requestId, action, nodeIds, confirmed]
+              properties:
+                requestId: { type: string, format: uuid, description: Lowercase UUID }
+                action: { type: string, enum: [reboot, poweroff] }
+                nodeIds: { type: array, minItems: 1, uniqueItems: true, items: { type: string, minLength: 1, maxLength: 256 } }
+                confirmed: { type: boolean, const: true }
+      responses:
+        "202":
+          description: Durable batch receipt with per-node state
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/NodePowerBatch" }
+        "400": { description: Missing confirmation or invalid action, request ID or target set }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { description: Selected node does not exist }
+        "409": { description: Request ID is in use for a different request or a selected node has a recent request }
+  /system/power-actions/{id}:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      operationId: getNodePower
+      summary: Administrator-only per-node power request receipt
+      responses:
+        "200":
+          description: Scheduled means the Agent received systemd confirmation that a timer was created. A missing receipt becomes unknown after expiry.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/NodePowerBatch" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { description: Unknown request ID }
   /nodes/{id}/health/actions:
     parameters:
       - { name: id, in: path, required: true, schema: { type: string } }
@@ -243,17 +421,223 @@ paths:
           description: Whether the first local administrator must be created
   /setup/admin:
     post:
-      security: []
+      description: Requires the installation bearer credential from setup.token on the controller.
+      security: [{ installationBearer: [] }]
       operationId: createFirstAdministrator
       responses:
         "201": { description: First administrator created }
+        "401": { description: Missing or invalid installation credential }
         "409": { description: Setup has already completed }
   /auth/register:
     post:
       security: []
       operationId: registerLocalUser
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: { type: string }
+                password: { type: string, writeOnly: true }
+                displayName: { type: string }
+                email: { type: string, description: Optional address for verification }
       responses:
         "202": { description: Registration is pending administrator approval }
+  /auth/email/verify:
+    post:
+      operationId: verifyAccountEmail
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [username, code]
+              properties:
+                username: { type: string }
+                code: { type: string, writeOnly: true }
+      responses:
+        "204": { description: Mailbox ownership verified }
+  /auth/password/forgot:
+    post:
+      operationId: requestPasswordRecovery
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [username, email]
+              properties:
+                username: { type: string }
+                email: { type: string }
+      responses:
+        "202": { description: Same response for all account and email matches }
+  /auth/password/reset:
+    post:
+      operationId: resetLocalPassword
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [username, code, password]
+              properties:
+                username: { type: string }
+                code: { type: string, writeOnly: true }
+                password: { type: string, writeOnly: true }
+      responses:
+        "204": { description: Password changed and prior account credentials revoked }
+  /access/me/profile:
+    patch:
+      operationId: setMyDisplayName
+      summary: Update the signed-in local account’s display name
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [displayName]
+              properties:
+                displayName: { type: string, description: Up to 128 UTF-8 bytes. Empty restores the username. }
+      responses:
+        "200":
+          description: Saved display name
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [displayName]
+                properties:
+                  displayName: { type: string }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /access/me/email:
+    get:
+      operationId: getOwnEmail
+      responses:
+        "200": { description: Own email address and verification status }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    put:
+      operationId: setOwnEmail
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [email, password]
+              properties:
+                email: { type: string }
+                password: { type: string, writeOnly: true }
+      responses:
+        "204": { description: Email updated after current password verification }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /system/mail:
+    get:
+      operationId: getNotificationMailSettings
+      responses:
+        "200": { description: Transport configuration, editable rules, default templates (presets), and per-event placeholder names (fields). The SMTP password is write-only. }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    put:
+      operationId: configureNotificationMail
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [revision, enabled, host, port, tlsMode, username, from, adminEmail, storageFreePercent, templates]
+              properties:
+                enabled: { type: boolean }
+                host: { type: string }
+                port: { type: integer, minimum: 1, maximum: 65535 }
+                revision: { type: integer, minimum: 0 }
+                tlsMode: { type: string, enum: [starttls, tls] }
+                username: { type: string }
+                password: { type: string, writeOnly: true }
+                hasPassword: { type: boolean, readOnly: true }
+                from: { type: string }
+                adminEmail: { type: string }
+                storageFreePercent: { type: integer, minimum: 1, maximum: 99 }
+                templates:
+                  type: object
+                  additionalProperties:
+                    type: object
+                    required: [enabled, subject, body]
+                    properties:
+                      enabled: { type: boolean }
+                      subject: { type: string, maxLength: 160 }
+                      body: { type: string, maxLength: 8000 }
+                      name: { type: string, maxLength: 80 }
+                      trigger: { type: string, enum: [hardware, temperature, nodeOffline, storageLow, scheduling, clusterDigest, monthlyBill, activation, announcement] }
+                      groupIds: { type: array, maxItems: 64, uniqueItems: true, items: { type: string } }
+                      temperatureC: { type: integer, minimum: 1, maximum: 200 }
+                      durationMinutes: { type: integer, minimum: 1, maximum: 1440 }
+                      freePercent: { type: integer, minimum: 1, maximum: 99 }
+      responses:
+        "204": { description: Administrator mail settings saved }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /system/mail/status:
+    get:
+      operationId: getMailDeliveryStatus
+      responses:
+        "200":
+          description: Mail outbox and last relay outcomes
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [queued, retrying]
+                properties:
+                  queued: { type: integer, minimum: 0 }
+                  retrying: { type: integer, minimum: 0 }
+                  lastAccepted: { type: string, format: date-time }
+                  lastFailure: { type: string, format: date-time }
+                  lastFailureDetail:
+                    type: object
+                    required: [stage]
+                    properties:
+                      stage: { type: string, enum: [configuration, dns, connect, greeting, certificate, starttls, tls, auth, sender, recipient, data, delivery] }
+                      smtpCode: { type: integer, minimum: 400, maximum: 599 }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /system/mail/announcements:
+    post:
+      operationId: queueMailAnnouncement
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [id, title, message]
+              properties:
+                id: { type: string }
+                title: { type: string }
+                message: { type: string }
+      responses:
+        "202": { description: Announcement queued for active verified accounts }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
   /auth/login:
     post:
       security: []
@@ -537,6 +921,7 @@ paths:
     get:
       operationId: getTopologySnapshot
       summary: Get the latest or a retained versioned topology snapshot
+      description: Dashboard requests for the latest view may share an enriched snapshot for one second. An explicit version reads the retained snapshot directly.
       parameters:
         - name: version
           in: query
@@ -642,6 +1027,32 @@ paths:
         "400": { description: Invalid taint set }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
+  /nodes/{nodeId}/display-name:
+    parameters:
+      - $ref: "#/components/parameters/NodeId"
+    put:
+      operationId: updateNodeDisplayName
+      summary: Set a node display name; an empty string restores the hostname
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [displayName]
+              properties:
+                displayName: { type: string, maxLength: 80 }
+      responses:
+        "200":
+          description: Updated node; its original name and identity are unchanged
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Node" }
+        "400": { description: Missing, overlong, or multiline display name }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
   /nodes/{nodeId}/configuration:
     parameters:
       - $ref: "#/components/parameters/NodeId"
@@ -845,7 +1256,7 @@ paths:
         schema: { type: string }
     post:
       operationId: ignoreAlert
-      summary: Confirm and ignore the current incident without declaring it repaired
+      summary: Ignore current alerts of the same type on this node without declaring repair
       requestBody:
         required: true
         content:
@@ -858,7 +1269,7 @@ paths:
                 revision: { type: integer, format: int64, minimum: 1 }
       responses:
         "200":
-          description: Ignored alert, excluded from active node alert severity until recovery or escalation
+          description: Selected ignored alert; all unresolved alerts of the same kind on this node are ignored atomically. Value and severity changes retain ignore until recovery. Alerts without a node are ignored individually.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Alert" }
@@ -944,6 +1355,10 @@ paths:
       summary: List persistent jobs in scheduler order
       parameters:
         - in: query
+          name: view
+          description: Summary omits job and allocation member log tails. Individual jobs retain their logs.
+          schema: { type: string, enum: [full, summary], default: full }
+        - in: query
           name: limit
           schema: { type: integer, minimum: 1, maximum: 1000, default: 100 }
       responses:
@@ -976,6 +1391,39 @@ paths:
               schema: { $ref: "#/components/schemas/Job" }
         "400": { description: Invalid job specification }
         "401": { $ref: "#/components/responses/Unauthorized" }
+  /jobs/script/cpu-preview:
+    post:
+      operationId: previewJobCPUSharing
+      summary: Preview SMT sharing on currently eligible nodes without queuing a job
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [script]
+              properties:
+                script: { type: string, minLength: 1 }
+      responses:
+        "200":
+          description: Candidates where the requested CPU width exceeds observed free physical cores
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [nodeId, name, freePhysicalCores]
+                      properties:
+                        nodeId: { type: string }
+                        name: { type: string }
+                        freePhysicalCores: { type: integer, minimum: 0 }
+        "400": { description: Invalid job script }
+        "401": { $ref: "#/components/responses/Unauthorized" }
   /jobs/script:
     post:
       operationId: submitJobScript
@@ -993,12 +1441,29 @@ paths:
                   type: string
                   minLength: 1
                   description: Complete UTF-8 XIRANG 1 script.
+                requestId:
+                  type: string
+                  maxLength: 128
+                  description: Owner-scoped retry key. Reuse with the exact same script to recover the original job IDs.
       responses:
         "201":
-          description: Script parsed and job persisted in the priority queue
+          description: One job or an atomically persisted array, including any initial batch preferences.
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/Job" }
+              schema:
+                oneOf:
+                  - { $ref: "#/components/schemas/Job" }
+                  - type: object
+                    required: [arrayId, items]
+                    properties:
+                      arrayId: { type: string }
+                      batchId: { type: string }
+                      items:
+                        type: array
+                        items: { $ref: "#/components/schemas/Job" }
+                      nodePlan:
+                        type: array
+                        items: { type: string }
         "400": { description: Invalid XIRANG 1 script or job specification }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
@@ -1168,6 +1633,41 @@ paths:
                     type: array
                     items: { $ref: "#/components/schemas/QueuePolicy" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+  /accounting/me/bill:
+    get:
+      operationId: getMyHourlyBill
+      summary: Read charges for the authenticated account for one UTC day
+      parameters:
+        - { name: date, in: query, required: true, schema: { type: string, format: date } }
+      responses:
+        "422": { description: Usage or cost exceeds its representable range }
+        "200":
+          description: UTC opening-hour batch tariff, with exact intra-hour receipt partitions when recorded. Older unlocated daily counters retain the closing tariff. Mixed invoices carry original denominations in costsByCurrency and an empty scalar currency.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [date, currency, hours, total]
+                properties:
+                  date: { type: string, format: date }
+                  currency: { type: string }
+                  hours:
+                    type: array
+                    items:
+                      type: object
+                      required: [hour, cost]
+                      properties:
+                        hour: { type: string }
+                        currency: { type: string }
+                        costsByCurrency: { $ref: "#/components/schemas/CurrencyCosts" }
+                        cost: { $ref: "#/components/schemas/UsageCost" }
+                  costsByCurrency: { $ref: "#/components/schemas/CurrencyCosts" }
+                  dailyOnlyCurrency: { type: string }
+                  dailyOnly: { $ref: "#/components/schemas/UsageCost" }
+                  total: { $ref: "#/components/schemas/UsageCost" }
+                  accountingGap: { type: boolean }
+                  timeSplitEstimated: { type: boolean }
+        "401": { $ref: "#/components/responses/Unauthorized" }
   /accounting/summary:
     get:
       operationId: getUsageSummary
@@ -1177,6 +1677,7 @@ paths:
         - { name: to, in: query, schema: { type: string, format: date } }
         - { name: ownerId, in: query, description: Administrator-only owner selection, schema: { type: string } }
       responses:
+        "422": { description: Usage or cost exceeds its representable range }
         "200":
           description: Daily and total usage
           content:
@@ -1191,6 +1692,7 @@ paths:
         - { name: from, in: query, schema: { type: string, format: date } }
         - { name: to, in: query, schema: { type: string, format: date } }
       responses:
+        "422": { description: Usage or cost exceeds its representable range }
         "200": { description: Administrator user usage list }
         "403": { $ref: "#/components/responses/Forbidden" }
   /accounting/rates:
@@ -1220,6 +1722,44 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/ElasticitySnapshot" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+  /software:
+    get:
+      operationId: listPublishedSoftware
+      summary: List administrator-approved software versions for any authenticated user
+      parameters:
+        - name: application
+          in: query
+          schema: { type: string, maxLength: 128 }
+      responses:
+        "200":
+          description: Published versions in descending routing order
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/Software" } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      operationId: registerSoftware
+      summary: Register and sign a single ELF executable from the shared Build volume
+      description: Requires an active administrator account with a compute UID. Stages a unique read-only snapshot on Build. Runtime libraries must be installed on each target.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SoftwareRegistration" }
+      responses:
+        "201":
+          description: Approved software and its pinned job selector
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Software" }
+        "400": { description: Invalid input, digest, ELF executable, target mount or runtime requirements }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { description: This application version and architecture is already published or the stored digest changed }
+        "503": { description: Software registration or shared storage unavailable }
   /build-workers:
     get:
       operationId: listBuildWorkers
@@ -1295,7 +1835,7 @@ paths:
   /builds/cleanup:
     post:
       operationId: cleanupBuilds
-      summary: Delete terminal build records and outputs beyond the active retention policy
+      summary: Delete expired terminal builds while preserving published software and shared snapshots
       responses:
         "200": { description: Cleanup result, content: { application/json: { schema: { $ref: "#/components/schemas/BuildCleanupResult" } } } }
   /builds/{buildId}:
@@ -1317,7 +1857,7 @@ paths:
       summary: Delete one terminal build record and its controller-managed outputs
       responses:
         "200": { description: Deletion result, content: { application/json: { schema: { $ref: "#/components/schemas/BuildCleanupResult" } } } }
-        "409": { description: Build is not terminal }
+        "409": { description: Build is not terminal or still has an approved runtime mapping }
   /builds/{buildId}/cancel:
     parameters:
       - name: buildId
@@ -1338,7 +1878,7 @@ paths:
         schema: { type: string }
     put:
       operationId: updateBuildRuntimeTargets
-      summary: Remap a completed application build variant to runtime nodes
+      summary: Approve runtime targets for a version or supply an empty array to unpublish it
       requestBody:
         required: true
         content:
@@ -1347,25 +1887,35 @@ paths:
               type: object
               required: [nodeIds]
               properties:
-                nodeIds: { type: array, minItems: 1, maxItems: 1024, uniqueItems: true, items: { type: string } }
+                nodeIds: { type: array, maxItems: 1024, uniqueItems: true, items: { type: string } }
       responses:
         "200": { description: Updated build routing, content: { application/json: { schema: { $ref: "#/components/schemas/Build" } } } }
   /shared-spaces:
     get:
       operationId: listSharedSpaces
       summary: List administrator-managed task shared spaces
+      parameters:
+        - name: view
+          in: query
+          description: The console view returns the inventory and available observations immediately, and queues pending capacity probes.
+          schema: { type: string, enum: [console] }
       responses:
         "200":
-          description: Shared spaces and the latest per-node operation results
+          description: Shared spaces, storage totals, and the latest per-node operation results
           content:
             application/json:
               schema:
                 type: object
-                required: [items]
+                required: [items, summary]
                 properties:
                   items:
                     type: array
                     items: { $ref: "#/components/schemas/SharedSpace" }
+                  summary: { $ref: "#/components/schemas/SharedStorageSummary" }
+                  pendingCapacitySpaceIds:
+                    type: array
+                    description: Console view volumes with missing or aging capacity observations being refreshed. Values present for these volumes are from previous observations.
+                    items: { type: string }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
     post:
@@ -1414,6 +1964,7 @@ paths:
       summary: Legacy alias for unsharing while retaining the source directory and files
       responses:
         "204": { description: Shared space removed }
+        "400": { description: Primary or managed Build volume is protected }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
@@ -1426,7 +1977,7 @@ paths:
     put:
       operationId: updateSharedSpaceQuota
       summary: Set an administrator-managed filesystem project quota for a shared directory
-      description: Zero removes the capacity limit. A nonzero whole-KiB limit must not exceed current physical filesystem available space or be below allocated usage. Requires an upgraded source Agent and enabled ext4 or XFS project quotas. Unsupported or unconfirmed enforcement fails explicitly.
+      description: Zero removes the capacity limit. A nonzero whole-KiB limit must not exceed current physical filesystem available space or be below allocated usage. Requires an upgraded source Agent and enabled ext4 or XFS project quotas. Build requires a separately managed project and cannot reuse another share's project. Unsupported or unconfirmed enforcement fails explicitly.
       requestBody:
         required: true
         content:
@@ -1458,9 +2009,45 @@ paths:
       summary: Remove mounts, export, and XIRANG configuration while retaining the source directory and files
       responses:
         "204": { description: Sharing removed; source data retained }
+        "400": { description: Primary or managed Build volume is protected }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
+  /shared-spaces/{spaceId}/owner-volume:
+    parameters:
+      - { name: spaceId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: attachSharedPersonalDirectories
+      summary: Verify and enable prepared personal directories (administrator)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [generation]
+              properties:
+                generation: { type: string, pattern: "^[0-9a-f]{32}$" }
+      responses:
+        "200": { description: Updated shared space, content: { application/json: { schema: { $ref: "#/components/schemas/SharedSpace" } } } }
+        "400": { description: Invalid or unprepared owner volume }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    delete:
+      operationId: detachSharedPersonalDirectories
+      summary: Detach the named generation of personal directories (administrator)
+      security: [{ managementBearer: [] }]
+      parameters:
+        - name: generation
+          in: query
+          required: true
+          schema: { type: string, pattern: "^[0-9a-f]{32}$" }
+      responses:
+        "204": { description: Owner volume detached }
+        "400": { description: Invalid generation or protected volume }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "501": { description: Owner volume management unavailable }
   /shared-spaces/{spaceId}/files:
     parameters:
       - name: spaceId
@@ -1470,15 +2057,17 @@ paths:
       - name: path
         in: query
         required: false
-        description: Relative directory or file path below the shared-space root.
+        description: Relative file path, or / for the named personal and public folders of an owner-managed volume. Use the path returned by the listing for subsequent operations.
         schema: { type: string }
     get:
       operationId: listSharedSpaceFiles
       summary: List file-tree entries visible to the authenticated user
       responses:
         "200":
-          description: Administrators receive all entries; users receive only entries they own.
+          description: Administrators see provisioned owners. Users see their own entries and published folders.
           content:
+            application/x-ndjson:
+              schema: { type: string, description: 'One JSON object per line with an items batch, followed by done or error.' }
             application/json:
               schema:
                 type: object
@@ -1490,6 +2079,7 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
+        "503": { description: The source export or SSH file service is unavailable }
     delete:
       operationId: deleteSharedSpaceFile
       summary: Delete an owned file or directory, or any entry as an administrator
@@ -1499,6 +2089,7 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
+        "503": { description: The source export or SSH file service is unavailable }
   /shared-spaces/{spaceId}/files/content:
     parameters:
       - name: spaceId
@@ -1512,18 +2103,31 @@ paths:
         schema: { type: string }
     get:
       operationId: downloadSharedSpaceFile
-      summary: Download an owned file, or any file as an administrator
+      summary: Stream a file or ZIP of a visible directory
+      parameters:
+        - name: archive
+          in: query
+          description: Stream the selected folder as a ZIP, including its empty directories.
+          schema: { type: string, enum: [zip] }
       responses:
         "200":
-          description: File content
+          description: File content or folder archive
           content:
+            application/zip:
+              schema: { type: string, format: binary }
             application/octet-stream:
               schema: { type: string, format: binary }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
+        "503": { description: The source export or SSH file service is unavailable }
     put:
       operationId: uploadSharedSpaceFile
+      parameters:
+        - name: mode
+          in: query
+          description: Publish atomically only if the destination does not exist. Omit to allow replacement.
+          schema: { type: string, enum: [create] }
       summary: Upload or replace an owned file, or any file as an administrator
       requestBody:
         required: true
@@ -1536,6 +2140,7 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
+        "503": { description: The source export or SSH file service is unavailable }
   /shared-spaces/{spaceId}/files/directory:
     parameters:
       - name: spaceId
@@ -1556,6 +2161,33 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
+        "503": { description: The source export or SSH file service is unavailable }
+  /shared-spaces/{spaceId}/files/copy:
+    parameters:
+      - name: spaceId
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      operationId: copySharedSpaceFile
+      summary: Copy a file or directory between readable and writable managed namespaces on the same share
+      parameters:
+        - name: directory
+          in: query
+          schema: { type: boolean, default: false }
+          description: Stage an entire directory tree and publish it without replacing an existing destination.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RenameSharedFile" }
+      responses:
+        "204": { description: File copied }
+        "400": { description: Invalid path }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "503": { description: The source export or SSH file service is unavailable }
   /shared-spaces/{spaceId}/files/rename:
     parameters:
       - name: spaceId
@@ -1576,10 +2208,270 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
+        "503": { description: The source export or SSH file service is unavailable }
+  /native-update:
+    get:
+      operationId: getNativeUpdate
+      summary: Read the current node's time-limited native package assignment
+      security: [{ nodeMTLS: [] }]
+      parameters:
+        - in: query
+          name: download
+          schema: { type: string, pattern: "^[a-f0-9]{32}$" }
+      responses:
+        "200":
+          description: Assignment or the corresponding signed release archive
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [nodeId, version, commit, architecture, nonce, expires, checksums, signature]
+                properties:
+                  nodeId: { type: string }
+                  version: { type: string }
+                  commit: { type: string }
+                  architecture: { type: string, enum: [amd64, arm64] }
+                  nonce: { type: string }
+                  expires: { type: integer, format: int64 }
+                  checksums: { type: string, format: byte }
+                  signature: { type: string, format: byte }
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        "204": { description: No valid assignment for this node }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { description: No matching download }
+        "503": { description: Invalid local update plan }
+  /compute-accounts:
+    get:
+      operationId: getNodeComputeAccountPlan
+      summary: Read the account provisioning plan for the authenticated node
+      security: [{ nodeMTLS: [] }]
+      description: Requires the enrolled node's current certificate. The certificate identity determines the node.
+      responses:
+        "200":
+          description: Node account plan
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ComputeAccountPlan" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      operationId: acknowledgeNodeComputeAccount
+      summary: Acknowledge an automatically provisioned identity for the authenticated node
+      security: [{ nodeMTLS: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - { $ref: "#/components/schemas/InteractiveIdentity" }
+                - type: object
+                  required: [automatic]
+                  properties: { automatic: { const: true } }
+      responses:
+        "204": { description: Binding revision accepted }
+        "400": { description: Invalid request }
+        "401": { description: Node certificate or binding identity rejected }
+        "409": { description: Binding revision conflict }
+  /terminal/quota-check:
+    post:
+      operationId: checkInteractiveQuota
+      summary: Check the authenticated user's proposed compute allocation or resize
+      security: [{ managementBearer: [] }]
+      description: Requires jobs.manage and a principal linked to a local user ID. A quota violation returns HTTP 200 with allowed false.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [nodeId, resources]
+              properties:
+                nodeId: { type: string }
+                jobId: { type: string, description: Existing job for a resize }
+                resources: { $ref: "#/components/schemas/ResourceVector" }
+                exclusiveCores: { type: integer, minimum: 0, maximum: 4096 }
+                timeoutSeconds: { type: integer, minimum: 0, maximum: 9223372036 }
+      responses:
+        "200":
+          description: Quota decision
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - type: object
+                    required: [allowed]
+                    properties: { allowed: { const: true } }
+                  - type: object
+                    required: [allowed, violation]
+                    properties:
+                      allowed: { const: false }
+                      violation:
+                        type: object
+                        required: [field, limit, total]
+                        properties:
+                          field: { type: string }
+                          limit: { type: integer, format: int64 }
+                          total: { type: integer, format: int64 }
+        "400": { description: Invalid allocation request }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { description: Principal is ineligible to check this allocation }
+        "503": { description: Quota checks unavailable }
+  /terminal/identities:
+    get:
+      operationId: listInteractiveIdentities
+      summary: List the authenticated user's managed Unix identity bindings
+      parameters:
+        - in: query
+          name: all
+          schema: { type: boolean, default: false }
+          description: Administrators may list all bindings.
+      responses:
+        "200":
+          description: Managed identity bindings
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/InteractiveIdentity" } }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    put:
+      operationId: setInteractiveIdentity
+      summary: Create or replace a managed Unix identity binding (administrator only)
+      description: Revision compare-and-swap; active allocations prohibit rebinding. The node independently checks its local administrator-owned identity configuration.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [identity, previousRevision]
+              properties:
+                identity: { $ref: "#/components/schemas/InteractiveIdentity" }
+                previousRevision: { type: integer, format: int64, minimum: 0 }
+      responses:
+        "200":
+          description: Saved binding
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/InteractiveIdentity" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { description: Stale revision, conflicting identity, or active allocation }
+  /terminal/allocations:
+    get:
+      operationId: listInteractiveAllocations
+      summary: List the authenticated user's active interactive compute jobs
+      responses:
+        "200":
+          description: Active interactive jobs
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/Job" } }
+    post:
+      operationId: createInteractiveAllocation
+      summary: Atomically reserve resources for a managed compute terminal
+      description: Requires an enabled identity binding and a node with managed-interactive-v1. The allocation survives browser and SSH disconnection. GPU UUID leases, complete physical CPU cores, project storage quotas and live changes require managed-interactive-resources-v2 and a fresh resource inventory. Retained workspaces keep their storage reservation after compute ends.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [nodeId, resources]
+              properties:
+                nodeId: { type: string }
+                resources: { $ref: "#/components/schemas/ResourceVector" }
+                exclusiveCores: { type: integer, minimum: 0, maximum: 4096, default: 0, description: Number of complete physical cores including all SMT threads. Zero selects CPU time quota. }
+                timeoutSeconds: { type: integer, format: int64, minimum: 1, maximum: 604800, default: 3600 }
+                queue: { type: string, default: default }
+                projectId: { type: string, default: interactive }
+      responses:
+        "201":
+          description: Durable allocation; preparation may still be pending
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Job" }
+        "400": { description: Invalid or unsupported resource request }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { description: Capacity or quota conflict }
+        "503": { description: Managed node execution unavailable }
+  /terminal/workspaces:
+    get:
+      operationId: listInteractiveWorkspaces
+      summary: List the authenticated user's retained compute workspaces
+      responses:
+        "200":
+          description: Workspace quotas, last usage observations and accounting status
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/InteractiveWorkspace" } }
+  /terminal/allocations/{id}:
+    patch:
+      operationId: resizeInteractiveAllocation
+      summary: Change an owned compute allocation's resource limits
+      description: The controller reserves the old and target resource envelope before sending the change. Only a durable ordered node receipt releases surplus capacity. An unsuccessful change preserves the old limits and consumes the requested revision. Active GPU contexts and storage or memory above a requested lower limit prevent shrinking.
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [previousRevision, resources]
+              properties:
+                previousRevision: { type: integer, format: int64, minimum: 1 }
+                exclusiveCores: { type: integer, minimum: 0, maximum: 4096, default: 0 }
+                resources: { $ref: "#/components/schemas/ResourceVector" }
+      responses:
+        "202":
+          description: Durable change intent; inspect resize and lastResize for completion
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Job" }
+        "400": { description: Invalid resource request }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { description: Revision, capacity, quota or pending-change conflict }
+        "503": { description: Node or resource inventory unavailable }
+    delete:
+      operationId: stopInteractiveAllocation
+      summary: End an owned interactive job and all its background processes
+      description: The owner or an administrator may request cancellation. Capacity stays reserved until a durable final usage receipt proves the cgroup is empty.
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+      responses:
+        "202":
+          description: Cancellation intent persisted
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Job" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
   /terminal/tickets:
     post:
       operationId: createTerminalTicket
-      summary: Issue an administrator-only, one-use, 30-second terminal ticket
+      summary: Issue a one-use, 30-second terminal ticket (jobs.manage required)
+      description: Supply an owned interactive jobId for managed compute. Omitting jobId requires an administrator and opens the separate administrative SSH terminal.
       requestBody:
         required: true
         content:
@@ -1590,6 +2482,7 @@ paths:
               required: [nodeId]
               properties:
                 nodeId: { type: string }
+                jobId: { type: string, description: Existing owned interactive allocation to attach. }
       responses:
         "201":
           description: One-use WebSocket ticket
@@ -1604,6 +2497,21 @@ paths:
       security: []
       operationId: connectTerminal
       summary: Upgrade to a WebSocket SSH terminal using a one-use ticket
+      description: >-
+        The controller is the SSH client. Within 15 seconds send one text JSON
+        frame with type auth, username, password, columns (20-500) and rows (5-300).
+        Credentials are ephemeral and are not included in the ticket or URL.
+        The server verifies the enrolled management address against its configured
+        known_hosts before password authentication, then requests an xterm-256color
+        PTY. A managed ticket executes the fixed attachment helper with a one-use grant;
+        an administrative ticket opens an interactive shell. A text JSON ready frame confirms SSH login;
+        a WebSocket upgrade alone does not. Send raw terminal input as binary
+        frames up to 64 KiB and resize as text JSON with type resize, columns and rows.
+        Output is binary, with ANSI sequences preserved. Text JSON error or closed
+        frames include a code. Sessions end on page departure, account revocation,
+        10 minutes idle or 30 minutes total. Each user and node is limited to four
+        connecting/active sessions, with sixteen across the controller. Closing a managed
+        connection only detaches; the allocation, background processes and accounting persist.
       parameters:
         - name: ticket
           in: query
@@ -1639,7 +2547,17 @@ paths:
       operationId: listLocalUsers
       summary: List XIRANG registrations and approval states
       responses:
-        "200": { description: Virtual XIRANG accounts; no Linux login users are created }
+        "200":
+          description: Local accounts with current mailbox and verification state for administrators
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/LocalAccount" } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
   /access/users/{userId}:
     patch:
       operationId: updateLocalUser
@@ -1651,6 +2569,74 @@ paths:
           schema: { type: string }
       responses:
         "200": { description: Updated user }
+  /access/users/{userId}/email:
+    put:
+      operationId: updateManagedAccountEmail
+      summary: Replace or remove the mailbox of a local account as an administrator
+      parameters:
+        - { name: userId, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [expectedEmail, email]
+              properties:
+                expectedEmail: { type: string, description: Mailbox displayed when editing began. Use an empty string for an account without a mailbox. }
+                email: { type: string, maxLength: 254, description: New single address or an empty string to remove it. A changed address requires fresh verification. }
+      responses:
+        "200":
+          description: Current account after the update
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/LocalAccount" }
+        "400": { description: Invalid or missing email fields }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { description: Unknown account }
+        "409": { description: Retired account or stale original address }
+  /access/users/{userId}/directory-entry:
+    delete:
+      operationId: removeRetiredDirectoryEntry
+      summary: Remove a confirmed retired account from the management directory while reserving its identity
+      parameters:
+        - { name: userId, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, computeUid]
+              properties:
+                username: { type: string }
+                computeUid: { type: integer }
+      responses:
+        "204": { description: Directory entry removed }
+        "403": { description: Administrator access required }
+        "409": { description: Account identity or retirement state differs }
+  /access/users/{userId}/purge-retired-data:
+    post:
+      operationId: purgeRetiredUserData
+      summary: Request removal of the retired user's managed home and personal volume data
+      parameters:
+        - { name: userId, in: path, required: true, schema: { type: string } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, computeUid]
+              properties:
+                username: { type: string }
+                computeUid: { type: integer }
+      responses:
+        "202": { description: The request is recorded. Nodes reconcile after jobs finish. }
+        "403": { description: Administrator access required }
+        "409": { description: Account identity or retirement state differs }
   /access/settings:
     get:
       operationId: getAccessSettings
@@ -1786,8 +2772,13 @@ paths:
   /system/backups:
     get:
       operationId: listBackups
+      parameters:
+        - in: query
+          name: view
+          description: Inventory returns manifests with matching file sizes without running integrity verification.
+          schema: { type: string, enum: [inventory] }
       responses:
-        "200": { description: Verified consistent recovery points }
+        "200": { description: Verified recovery points by default or a metadata-only inventory when requested }
     post:
       operationId: createBackup
       responses:
@@ -1796,6 +2787,70 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/BackupManifest" }
+  /system/state-archive:
+    get:
+      operationId: getControllerStateArchive
+      summary: Inspect primary state retention and archive availability as an administrator
+      responses:
+        "200":
+          description: Effective policy, occupied pages, file length and archive destination
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StateArchiveStatus" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    put:
+      operationId: updateControllerStateArchive
+      summary: Configure the primary state file limit and shared archive destination
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/StateArchivePolicy" }
+      responses:
+        "200":
+          description: Saved archive configuration
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StateArchiveStatus" }
+        "400": { description: Invalid limit, shared volume or archive directory }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /system/log-retention:
+    get:
+      operationId: getClusterLogRetention
+      summary: Read the administrator-managed cluster log capacity and current usage
+      responses:
+        "200":
+          description: Effective limit and currently retained cluster log bytes
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/LogRetention" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    put:
+      operationId: setClusterLogRetention
+      summary: Set the cluster log capacity as an administrator
+      description: A lower limit can discard older retained logs. Zero removes the aggregate capacity limit.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [limitBytes]
+              properties:
+                limitBytes: { $ref: "#/components/schemas/LogCapacityBytes" }
+      responses:
+        "200":
+          description: Saved limit and current retained bytes after applying it
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/LogRetention" }
+        "400": { description: Supply zero or an integer of at least 1073741824 bytes }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
   /system/telemetry-interval:
     get:
       operationId: getTelemetryInterval
@@ -1863,6 +2918,10 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
 components:
   securitySchemes:
+    installationBearer:
+      type: http
+      scheme: bearer
+      description: Local setup.token for the initial administrator.
     managementBearer:
       type: http
       scheme: bearer
@@ -1885,6 +2944,53 @@ components:
     NotFound:
       description: Resource not found
   schemas:
+    LocalAccount:
+      type: object
+      required: [id, username, role, status, createdAt]
+      properties:
+        id: { type: string }
+        username: { type: string }
+        displayName: { type: string }
+        role: { type: string }
+        status: { type: string, enum: [pending, active, disabled, rejected, retired] }
+        email: { type: string, description: Omitted when no address is registered }
+        emailVerified: { type: boolean, default: false }
+        groupIds: { type: array, items: { type: string } }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+    WebConsoleRelease:
+      type: object
+      required: [id, version, commit]
+      properties:
+        id: { type: string, description: SHA-256 of the signed manifest, or installed for the bundled console }
+        version: { type: string }
+        commit: { type: string }
+    WebConsoleStatus:
+      type: object
+      required: [enabled, revision, active, candidateStatus]
+      properties:
+        enabled: { type: boolean }
+        revision: { type: integer, minimum: 0 }
+        active: { $ref: "#/components/schemas/WebConsoleRelease" }
+        previous: { $ref: "#/components/schemas/WebConsoleRelease" }
+        candidate: { $ref: "#/components/schemas/WebConsoleRelease" }
+        candidateStatus: { type: string, enum: [disabled, missing, invalid, incompatible, asset_conflict, active, retention_full, ready] }
+    ClusterMaintenance:
+      type: object
+      required: [active, revision, restoring]
+      properties:
+        active: { type: boolean }
+        revision: { type: integer, minimum: 0 }
+        restoring: { type: boolean }
+        progress:
+          type: object
+          required: [observedAt, jobs, builds, pendingNodes]
+          properties:
+            observedAt: { type: string, format: date-time }
+            jobs: { type: integer, minimum: 0 }
+            builds: { type: integer, minimum: 0 }
+            pendingNodes: { type: array, items: { type: string } }
+            issue: { type: string }
     AlertPolicy:
       type: object
       additionalProperties: false
@@ -1929,7 +3035,7 @@ components:
       required: [name, status]
       properties:
         name: { type: string, maxLength: 64 }
-        status: { type: string, enum: [available, partial, unavailable, disabled] }
+        status: { type: string, enum: [available, partial, unavailable, disabled, not_applicable] }
         message: { type: string, maxLength: 512 }
         windowSeconds: { type: integer, minimum: 0, maximum: 86400 }
         limit: { type: integer, minimum: 0, maximum: 256 }
@@ -1962,6 +3068,25 @@ components:
         receivedAt: { type: string, format: date-time }
         actor: { type: string, description: Server-attributed operator for manual repair records }
         relatedEventId: { type: string }
+    NodePowerBatch:
+      type: object
+      required: [id, action, actor, createdAt, expiresAt, targets]
+      properties:
+        id: { type: string, format: uuid }
+        action: { type: string, enum: [reboot, poweroff] }
+        actor: { type: string }
+        createdAt: { type: string, format: date-time }
+        expiresAt: { type: string, format: date-time }
+        targets:
+          type: array
+          items:
+            type: object
+            required: [nodeId, status]
+            properties:
+              nodeId: { type: string }
+              status: { type: string, enum: [waiting, pending, scheduled, failed, skipped, unknown] }
+              message: { type: string }
+              controller: { type: boolean }
     BMCAction:
       type: object
       required: [id, nodeId, action, actor, status, createdAt]
@@ -2000,7 +3125,7 @@ components:
           description: Maximum runtime for group members. Zero in legacy or omitted input is normalized to seven days; administrator accounts are unlimited.
         disabled: { type: boolean, default: false, description: Disabled groups cannot submit new jobs. }
         disableSuspendQueued: { type: boolean, default: false, description: Suspend queued jobs governed by this group when it is disabled; enabling the group resumes only jobs suspended by this policy. }
-        disableEndSessions: { type: boolean, default: false, description: Revoke member browser sessions and close active administrator terminal sessions when the group is disabled. }
+        disableEndSessions: { type: boolean, default: false, description: Revoke member browser sessions and close active SSH terminal sessions when the group is disabled. }
         createdAt: { type: string, format: date-time, readOnly: true }
         updatedAt: { type: string, format: date-time, readOnly: true }
     NativeArtifact:
@@ -2139,6 +3264,8 @@ components:
       required: [id, projectId, queue, priority, status, task, maxAttempts, attempt, createdAt, updatedAt]
       properties:
         id: { type: string }
+        kind: { type: string, enum: [batch, interactive], description: Missing means batch for older records. }
+        interactive: { $ref: "#/components/schemas/InteractiveAllocation" }
         projectId: { type: string }
         queue: { type: string }
         priority: { type: integer, format: int32 }
@@ -2151,6 +3278,7 @@ components:
         arrayId: { type: string }
         arrayIndex: { type: integer, format: int32, minimum: 0 }
         arraySize: { type: integer, format: int32, minimum: 0 }
+        batchConcurrency: { type: integer, minimum: 0, maximum: 1000 }
         dependencies:
           type: array
           items: { $ref: "#/components/schemas/JobDependency" }
@@ -2227,6 +3355,8 @@ components:
           type: object
           properties:
             requiredArchitecture: { type: string }
+            batchCandidates: { type: array, items: { type: string } }
+            preferredNodeId: { type: string }
             requiredLabels:
               type: object
               additionalProperties: { type: string }
@@ -2352,6 +3482,8 @@ components:
         resourceQuota: { $ref: "#/components/schemas/ResourceVector" }
         projectResourceQuota: { $ref: "#/components/schemas/ResourceVector" }
         backfill: { type: boolean }
+        preemptionGroupIds: { type: array, items: { type: string }, maxItems: 1024 }
+        maxGroupPriority: { type: integer, minimum: -1000, maximum: 1000 }
         allowPreemption: { type: boolean }
         preemptible: { type: boolean }
         preemptionGraceSeconds: { type: integer, format: int32, minimum: 0, maximum: 300 }
@@ -2378,6 +3510,8 @@ components:
         projectResourceQuota: { $ref: "#/components/schemas/ResourceVector" }
         backfill: { type: boolean, default: true }
         allowPreemption: { type: boolean, default: false }
+        preemptionGroupIds: { type: array, items: { type: string }, maxItems: 1024 }
+        maxGroupPriority: { type: integer, format: int32, minimum: -1000, maximum: 1000, default: 0 }
         preemptible: { type: boolean, default: false }
         preemptionGraceSeconds: { type: integer, format: int32, minimum: 0, maximum: 300, default: 10 }
         maxPreemptionsPerJob: { type: integer, format: int32, minimum: 0, maximum: 100, default: 3 }
@@ -2409,6 +3543,10 @@ components:
               suggestedAdditionalNodes: { type: integer, format: int32, minimum: 0 }
               limitedByBudget: { type: boolean }
               reason: { type: string }
+    CurrencyCosts:
+      type: object
+      description: Resource charges in millionths, keyed by original currency. Multiple keys mean the scalar currency is empty and scalar cost fields are zero. No conversion is performed.
+      additionalProperties: { $ref: "#/components/schemas/UsageCost" }
     UsageCost:
       type: object
       required: [cpuCostMicros, memoryCostMicros, gpuCostMicros, storageCostMicros, totalCostMicros]
@@ -2416,37 +3554,57 @@ components:
         cpuCostMicros: { type: integer, format: int64, minimum: 0 }
         memoryCostMicros: { type: integer, format: int64, minimum: 0 }
         gpuCostMicros: { type: integer, format: int64, minimum: 0 }
+        sharedStorageCostMicros: { type: integer, format: int64, minimum: 0, description: Included in storageCostMicros }
         storageCostMicros: { type: integer, format: int64, minimum: 0 }
         totalCostMicros: { type: integer, format: int64, minimum: 0 }
     DailyUsageCost:
       type: object
       required: [date, ownerId, cpuUsageMicros, memoryByteSeconds, gpuDeviceSeconds, wallTimeMillis, workspaceByteSeconds, peakWorkspaceBytes, cost]
       properties:
+        costsByCurrency: { $ref: "#/components/schemas/CurrencyCosts" }
+        sharedStorageGiBDays: { type: number, minimum: 0 }
+        sharedStorageMeteredSeconds: { type: number, minimum: 0 }
+        interactiveUsage: { $ref: "#/components/schemas/InteractiveCounters" }
         date: { type: string, format: date }
+        currency: { type: string }
         ownerId: { type: string }
         ownerName: { type: string }
-        cpuUsageMicros: { type: integer, format: int64, minimum: 0 }
-        memoryByteSeconds: { type: integer, format: int64, minimum: 0 }
-        gpuDeviceSeconds: { type: integer, format: int64, minimum: 0 }
-        wallTimeMillis: { type: integer, format: int64, minimum: 0 }
-        workspaceByteSeconds: { type: integer, format: int64, minimum: 0 }
-        peakWorkspaceBytes: { type: integer, format: int64, minimum: 0 }
+        cpuUsageMicros: { type: integer, minimum: 0, maximum: 18446744073709551615 }
+        memoryByteSeconds: { type: integer, minimum: 0, maximum: 18446744073709551615 }
+        gpuDeviceSeconds: { type: integer, minimum: 0, maximum: 18446744073709551615 }
+        wallTimeMillis: { type: integer, minimum: 0, maximum: 18446744073709551615 }
+        workspaceByteSeconds: { type: integer, minimum: 0, maximum: 18446744073709551615 }
+        peakWorkspaceBytes: { type: integer, minimum: 0, maximum: 18446744073709551615 }
         cost: { $ref: "#/components/schemas/UsageCost" }
     UsageSummary:
       type: object
       required: [from, to, currency, cpuUsageMicros, memoryByteSeconds, gpuDeviceSeconds, wallTimeMillis, workspaceByteSeconds, peakWorkspaceBytes, cost, daily]
       properties:
+        costsByCurrency: { $ref: "#/components/schemas/CurrencyCosts" }
+        sharedStorageGiBDays: { type: number, minimum: 0 }
+        sharedStorageMeteredSeconds: { type: number, minimum: 0 }
+        personalSharedUsage:
+          type: object
+          description: Latest personal shared file sizes across source volumes, independent of the billing period. Omitted when unmeasured.
+          required: [bytes, observedAt]
+          properties:
+            bytes: { type: integer, format: int64, minimum: 0 }
+            observedAt: { type: string, format: date-time }
+        interactiveUsage: { $ref: "#/components/schemas/InteractiveCounters" }
+        accountingGap: { type: boolean, description: Some requested intervals are missing; recorded totals are incomplete. }
+        timeSplitEstimated: { type: boolean, description: Usage at day or tariff boundaries was proportionally estimated within a measured interval. }
+        storageMeasured: { type: boolean, description: At least one valid managed workspace sample was observed. }
         ownerId: { type: string }
         ownerName: { type: string }
         from: { type: string, format: date }
         to: { type: string, format: date }
-        currency: { type: string, minLength: 3, maxLength: 3 }
-        cpuUsageMicros: { type: integer, format: int64, minimum: 0 }
-        memoryByteSeconds: { type: integer, format: int64, minimum: 0 }
-        gpuDeviceSeconds: { type: integer, format: int64, minimum: 0 }
-        wallTimeMillis: { type: integer, format: int64, minimum: 0 }
-        workspaceByteSeconds: { type: integer, format: int64, minimum: 0 }
-        peakWorkspaceBytes: { type: integer, format: int64, minimum: 0 }
+        currency: { type: string, description: Empty for a mixed-currency period. }
+        cpuUsageMicros: { type: integer, minimum: 0, maximum: 18446744073709551615 }
+        memoryByteSeconds: { type: integer, minimum: 0, maximum: 18446744073709551615 }
+        gpuDeviceSeconds: { type: integer, minimum: 0, maximum: 18446744073709551615 }
+        wallTimeMillis: { type: integer, minimum: 0, maximum: 18446744073709551615 }
+        workspaceByteSeconds: { type: integer, minimum: 0, maximum: 18446744073709551615 }
+        peakWorkspaceBytes: { type: integer, minimum: 0, maximum: 18446744073709551615 }
         cost: { $ref: "#/components/schemas/UsageCost" }
         daily:
           type: array
@@ -2468,6 +3626,7 @@ components:
       type: object
       required: [id, architecture, toolchains, isolation, ready]
       properties:
+        cpuPlacement: { $ref: "#/components/schemas/CPUPlacement" }
         id: { type: string }
         architecture: { type: string }
         toolchains: { type: array, items: { type: string } }
@@ -2507,6 +3666,33 @@ components:
         fingerprint: { type: string, pattern: "^[a-f0-9]{64}$" }
         pairingRequired: { type: boolean }
         activatedAt: { type: string, format: date-time }
+    SoftwareRegistration:
+      type: object
+      additionalProperties: false
+      required: [application, version, path, architecture, runtimeNodeIds]
+      properties:
+        application: { type: string, pattern: '^[a-zA-Z0-9][a-zA-Z0-9._+-]{0,127}$' }
+        version: { type: string, pattern: '^[a-zA-Z0-9][a-zA-Z0-9._+-]{0,127}$' }
+        path: { type: string, maxLength: 1024, description: Clean relative path inside Build, example: mpi/bin/reduce }
+        architecture: { type: string, enum: [amd64, arm64, riscv64, ppc64le] }
+        runtimeNodeIds: { type: array, minItems: 1, maxItems: 1024, items: { type: string } }
+        runtimeRequirements: { type: object, maxProperties: 64, additionalProperties: { type: string } }
+        sha256: { type: string, description: Optional expected file digest, pattern: '^[a-fA-F0-9]{64}$' }
+    Software:
+      type: object
+      required: [id, selector, application, version, source, architecture, runtimeNodeIds, sha256, registeredAt]
+      properties:
+        id: { type: string }
+        selector: { type: string, description: Use this exact value in the application field of a job to pin this approved version. }
+        application: { type: string }
+        version: { type: string }
+        source: { type: string, enum: [registration, build] }
+        path: { type: string, description: Original relative Build path for a registration }
+        architecture: { type: string }
+        runtimeNodeIds: { type: array, items: { type: string } }
+        runtimeRequirements: { type: object, additionalProperties: { type: string } }
+        sha256: { type: string }
+        registeredAt: { type: string, format: date-time }
     BuildRecipeRequest:
       type: object
       additionalProperties: false
@@ -2552,15 +3738,39 @@ components:
       required: [id, status, recipe, workerId, artifact, createdAt, startedAt]
       properties:
         id: { type: string }
+        registeredSoftware: { type: boolean, description: Existing Build executable registered by an administrator }
         status: { type: string, enum: [running, canceling, succeeded, failed, canceled] }
         recipe:
-          allOf:
-            - { $ref: "#/components/schemas/BuildRecipeRequest" }
-            - type: object
-              properties:
-                timeout: { type: integer, format: int64, description: Go duration in nanoseconds }
+          type: object
+          description: Stored build recipe or registration metadata. Registration has no compiler command and uses zero build resources.
+          required: [name, architecture, sourcePath, sourceSha256, outputPath, timeout]
+          properties:
+            name: { type: string }
+            application: { type: string }
+            variant: { type: string }
+            architecture: { type: string }
+            sourceSpaceId: { type: string }
+            sourcePath: { type: string }
+            sourceSha256: { type: string }
+            outputSpaceId: { type: string }
+            outputPath: { type: string }
+            publishPath: { type: string }
+            runtimeEntrypoint: { type: string }
+            runtimeNodeIds: { type: array, items: { type: string } }
+            runtimeRequirements: { type: object, additionalProperties: { type: string } }
+            timeout: { type: integer, format: int64, description: Go duration in nanoseconds }
+            toolchain: { type: string }
+            workerId: { type: string }
+            builderArchitecture: { type: string }
+            crossCompile: { type: boolean }
+            environment: { type: object, additionalProperties: { type: string } }
+            command: { type: [array, "null"], items: { type: string } }
+            steps: { type: array, items: { type: array, items: { type: string } } }
+            milliCpu: { type: integer, format: int64 }
+            memoryBytes: { type: integer, format: int64 }
         workerId: { type: string }
         logTail: { type: string, maxLength: 65536 }
+        logsObservedAt: { type: string, format: date-time, description: Original build log snapshot time when available }
         failure: { type: string, maxLength: 4096 }
         artifact:
           type: object
@@ -2759,6 +3969,7 @@ components:
         distribution: { type: string }
         kernelVersion: { type: string }
         runtimeFacts: { type: object, additionalProperties: { type: string } }
+        interactiveResources: { $ref: "#/components/schemas/InteractiveResourceInventory" }
         agentVersion: { type: string }
         capabilities:
           type: array
@@ -2784,14 +3995,36 @@ components:
           additionalProperties:
             type: object
             additionalProperties: { type: integer, format: int64, minimum: 0 }
+    CPUPlacement:
+      type: object
+      required: [observedAt]
+      properties:
+        observedAt: { type: string, format: date-time }
+        interactive: { $ref: "#/components/schemas/CPUPool" }
+        batch: { $ref: "#/components/schemas/CPUPool" }
+        build: { $ref: "#/components/schemas/CPUPool" }
+    CPUPool:
+      type: object
+      required: [logicalCPUs, physicalCores, freePhysicalCores, smt]
+      properties:
+        logicalCPUs: { type: integer, minimum: 1 }
+        physicalCores: { type: integer, minimum: 1 }
+        freePhysicalCores: { type: integer, minimum: 0 }
+        smt: { type: boolean }
     Node:
       type: object
       required: [id, name, status, os, architecture, capacity, allocatable, allocated, revision, createdAt, updatedAt, lastSeenAt]
       properties:
         id: { type: string }
         name: { type: string }
+        displayName: { type: string, maxLength: 80, description: Administrator-defined display name; name remains the Agent hostname }
         status: { type: string }
         desiredStatus: { type: string, enum: [ready, cordoned, draining] }
+        maintenanceDrainRevision:
+          type: integer
+          minimum: 1
+          readOnly: true
+          description: Maintenance revision whose drain was confirmed by the Agent.
         pendingModeCommandId: { type: string }
         pendingManagementCommandId: { type: string }
         desiredManagementPanel: { type: boolean }
@@ -2805,6 +4038,8 @@ components:
         distribution: { type: string }
         kernelVersion: { type: string }
         runtimeFacts: { type: object, additionalProperties: { type: string } }
+        cpuPlacement: { $ref: "#/components/schemas/CPUPlacement" }
+        interactiveResources: { $ref: "#/components/schemas/InteractiveResourceInventory" }
         agentVersion: { type: string }
         cpuModel: { type: string }
         cpuFeatures:
@@ -2879,11 +4114,16 @@ components:
         sourceAddress: { type: string }
         clientAddress: { type: string }
         networkInterface: { type: string }
+        mountCheckedAt: { type: integer, format: int64, readOnly: true, description: Last mount verification time in Unix seconds. }
+        ownerClientAddress: { type: string, readOnly: true, description: Client IP from the last confirmed native owner mount. }
     SharedSpace:
       type: object
       required: [id, name, sourceNodeId, sourcePath, mountPath, target, status, createdAt, updatedAt]
       properties:
         id: { type: string }
+        primary: { type: boolean, readOnly: true, description: Marks the protected primary shared volume. }
+        buildParentId: { type: string, readOnly: true, description: Primary personal share associated with the managed Build volume. }
+        purpose: { type: string, enum: [build], readOnly: true, description: Designates the system-managed Build volume. }
         name: { type: string }
         sourceNodeId: { type: string }
         sourcePath: { type: string }
@@ -2902,13 +4142,23 @@ components:
         totalBytes: { type: integer, format: int64, minimum: 0 }
         capacityObservedAt: { type: string, format: date-time }
         capacityError: { type: string }
+        directoryUsageObservedAt: { type: string, format: date-time, description: Time of the apparent file-size scan. Omitted when that measurement is unavailable. }
         quotaBytes: { type: integer, format: int64, minimum: 0, description: Last acknowledged administrative limit; zero means unlimited. }
-        quotaStatus: { type: string, enum: [available, unlimited, enforced, unsupported, unknown] }
+        quotaStatus: { type: string, enum: [available, unlimited, enforced, shared, unsupported, unknown] }
+        quotaSharedWith: { type: string, readOnly: true, description: Verified parent sharing the same enforced project as the managed Build volume. }
         quotaEnforcedBytes: { type: integer, format: int64, minimum: 0, description: Current kernel hard limit from the source observation. }
         quotaAllocatedBytes: { type: integer, format: int64, minimum: 0, description: Kernel project allocation including filesystem metadata; distinct from apparent file size. }
         quotaError: { type: string }
         createdAt: { type: string, format: date-time }
         updatedAt: { type: string, format: date-time }
+    SharedStorageSummary:
+      type: object
+      properties:
+        usedBytes: { type: integer, format: int64, minimum: 0, description: Apparent regular file bytes from all shared source directories. Omitted when any directory measurement is missing. }
+        availableBytes: { type: integer, format: int64, minimum: 0, description: Available space across identified backing filesystems counted once each. Omitted when any backing filesystem measurement is missing. }
+        totalBytes: { type: integer, format: int64, minimum: 0, description: Total capacity across identified backing filesystems counted once each. Omitted when any backing filesystem measurement is missing. }
+        missingUsageSpaceIds: { type: array, items: { type: string } }
+        missingBackingSpaceIds: { type: array, items: { type: string } }
     SharedFile:
       type: object
       required: [path, name, directory, sizeBytes, modifiedAt, owner, ownedByUser]
@@ -2916,6 +4166,7 @@ components:
         path: { type: string }
         name: { type: string }
         directory: { type: boolean }
+        executable: { type: boolean }
         sizeBytes: { type: integer, format: int64, minimum: 0 }
         modifiedAt: { type: string, format: date-time }
         owner: { type: string }
@@ -2933,6 +4184,168 @@ components:
       properties:
         oldPath: { type: string, minLength: 1, maxLength: 1024 }
         newPath: { type: string, minLength: 1, maxLength: 1024 }
+    ComputeAccountPlan:
+      type: object
+      required: [nodeId, accounts]
+      properties:
+        nodeId: { type: string }
+        legacyPaths: { type: array, items: { type: string } }
+        accounts:
+          type: [array, "null"]
+          items:
+            type: object
+            required: [identity, status]
+            properties:
+              identity: { $ref: "#/components/schemas/InteractiveIdentity" }
+              status: { type: string }
+              buildAdmin: { type: boolean }
+              purgeRetiredData: { type: boolean }
+              storageLimitBytes: { type: integer, format: int64 }
+              needsBinding: { type: boolean }
+              canRemove: { type: boolean }
+        ownerVolumes:
+          type: array
+          items:
+            type: object
+            required: [spaceId, generation]
+            properties:
+              spaceId: { type: string }
+              generation: { type: string }
+              build: { type: boolean }
+              name: { type: string }
+              source: { type: boolean }
+              provisionOnly: { type: boolean }
+              legacySourcePath: { type: string }
+        buildVolume:
+          type: object
+          required: [spaceId, sourcePath, mountPath]
+          properties:
+            spaceId: { type: string }
+            sourcePath: { type: string }
+            mountPath: { type: string }
+            source: { type: boolean }
+            ready: { type: boolean }
+            legacyOwnerId: { type: string }
+            legacyGeneration: { type: string }
+    InteractiveIdentity:
+      type: object
+      additionalProperties: false
+      required: [ownerId, nodeId, username, uid, gid, revision, enabled]
+      properties:
+        automatic: { type: boolean }
+        ownerId: { type: string }
+        nodeId: { type: string }
+        username: { type: string }
+        uid: { type: integer, minimum: 1, maximum: 4294967295 }
+        gid: { type: integer, minimum: 1, maximum: 4294967295 }
+        revision: { type: integer, format: int64, minimum: 1 }
+        enabled: { type: boolean }
+    FractionalUsageCounter:
+      type: object
+      required: [whole, nanofraction]
+      properties:
+        whole: { type: integer, format: int64, minimum: 0 }
+        nanofraction: { type: integer, minimum: 0, maximum: 999999999 }
+    InteractiveCounters:
+      type: object
+      required: [cpuUsageMicros, memoryByteSeconds, gpuDeviceSeconds, wallTimeNanos]
+      properties:
+        cpuUsageMicros: { type: integer, format: int64, minimum: 0 }
+        memoryByteSeconds: { $ref: "#/components/schemas/FractionalUsageCounter" }
+        gpuDeviceSeconds: { $ref: "#/components/schemas/FractionalUsageCounter" }
+        workspaceByteSeconds: { $ref: "#/components/schemas/FractionalUsageCounter" }
+        wallTimeNanos: { type: integer, format: int64, minimum: 0 }
+    InteractiveGPU:
+      type: object
+      required: [uuid, minor]
+      properties:
+        uuid: { type: string, description: "Whole-device identity. NVIDIA driver GPU UUID or AMD- followed by the canonical PCI address (e.g. AMD-0000:41:00.0)." }
+        minor: { type: integer, minimum: 0, description: "NVIDIA device minor or AMD DRM render minor." }
+    InteractiveResourceSet:
+      type: object
+      required: [resources]
+      properties:
+        resources: { $ref: "#/components/schemas/ResourceVector" }
+        cpus: { type: array, items: { type: integer, minimum: 0 } }
+        gpus: { type: array, items: { $ref: "#/components/schemas/InteractiveGPU" } }
+    InteractiveResourceInventory:
+      type: object
+      required: [version, observedAt]
+      properties:
+        version: { type: integer, enum: [2] }
+        observedAt: { type: string, format: date-time }
+        cores: { type: array, items: { type: array, items: { type: integer, minimum: 0 } } }
+        gpus: { type: array, items: { $ref: "#/components/schemas/InteractiveGPU" } }
+        storageOwners: { type: array, items: { type: string } }
+        gpuAffinity:
+          type: object
+          additionalProperties:
+            type: object
+            properties:
+              pciPath: { type: string }
+              localCpus: { type: string }
+        gpuNumaNodes: { type: object, additionalProperties: { type: integer, minimum: 0 } }
+        numaDomains: { type: array, items: { $ref: "#/components/schemas/InteractiveNUMADomain" } }
+    InteractiveNUMADomain:
+      type: object
+      required: [id, cpus]
+      properties:
+        id: { type: integer, minimum: 0 }
+        cpus: { type: string }
+        socket: { type: integer, minimum: 0 }
+        distances: { type: object, additionalProperties: { type: integer, minimum: 1 } }
+        freeQuotaCores: { type: integer, minimum: 0 }
+    InteractiveResizeReceipt:
+      type: object
+      required: [id, revision, applied]
+      properties:
+        id: { type: string }
+        revision: { type: integer, format: int64, minimum: 1 }
+        applied: { type: boolean }
+        reason: { type: string, maxLength: 2048 }
+    InteractiveResize:
+      type: object
+      required: [id, revision, target, requestedAt]
+      properties:
+        id: { type: string }
+        revision: { type: integer, format: int64, minimum: 1 }
+        exclusiveCores: { type: integer, minimum: 0 }
+        target: { $ref: "#/components/schemas/InteractiveResourceSet" }
+        requestedAt: { type: string, format: date-time }
+    InteractiveWorkspace:
+      type: object
+      required: [id, identity, limitBytes, usage, bytes, peakBytes, createdAt]
+      properties:
+        id: { type: string }
+        identity: { $ref: "#/components/schemas/InteractiveIdentity" }
+        ownerName: { type: string }
+        queue: { type: string }
+        projectId: { type: string }
+        limitBytes: { type: integer, format: int64, minimum: 0 }
+        activeJobId: { type: string }
+        usage: { $ref: "#/components/schemas/InteractiveAllocation" }
+        bytes: { type: integer, format: int64, minimum: 0 }
+        peakBytes: { type: integer, format: int64, minimum: 0 }
+        createdAt: { type: string, format: date-time }
+    InteractiveAllocation:
+      type: object
+      required: [identity, revision, expiresAt, sequence, counters, total]
+      properties:
+        identity: { $ref: "#/components/schemas/InteractiveIdentity" }
+        revision: { type: integer, format: int64, minimum: 1 }
+        expiresAt: { type: string, format: date-time }
+        bootId: { type: string }
+        epoch: { type: string }
+        sequence: { type: integer, format: int64, minimum: 0 }
+        counters: { $ref: "#/components/schemas/InteractiveCounters" }
+        total: { $ref: "#/components/schemas/InteractiveCounters" }
+        lastIntervalEnd: { type: string, format: date-time }
+        accountingGap: { type: boolean }
+        final: { type: boolean }
+        exclusiveCores: { type: integer, minimum: 0 }
+        lease: { $ref: "#/components/schemas/InteractiveResourceSet" }
+        resize: { $ref: "#/components/schemas/InteractiveResize" }
+        lastResize: { $ref: "#/components/schemas/InteractiveResizeReceipt" }
     TerminalTicket:
       type: object
       required: [ticket, expiresAt]
@@ -3004,6 +4417,7 @@ components:
         kernelVersion: { type: string }
         architecture: { type: string }
         runtimeFacts: { type: object, additionalProperties: { type: string } }
+        interactiveResources: { $ref: "#/components/schemas/InteractiveResourceInventory" }
         logicalCpuCount: { type: integer, format: int32, minimum: 1 }
         cpuModel: { type: string }
         cpuFeatures:
@@ -3026,6 +4440,54 @@ components:
           additionalProperties: { type: string }
         observedAt: { type: string, format: date-time }
         receivedAt: { type: string, format: date-time }
+    LogCapacityBytes:
+      description: Unquoted decimal integer in bytes. Use zero for unlimited or at least one GiB. The input accepts whole-number literals without fractions or exponents.
+      type: integer
+      format: int64
+      maximum: 9223372036854775807
+      oneOf:
+        - { const: 0 }
+        - { minimum: 1073741824 }
+    StateArchivePolicy:
+      type: object
+      required: [limitBytes, spaceId, directory]
+      properties:
+        limitBytes: { type: integer, format: int64, minimum: 1073741824, default: 32212254720 }
+        spaceId: { type: string, description: "Empty selects the sole local native shared volume." }
+        directory: { type: string, maxLength: 512, description: "Relative to the cluster-private archive area of the selected volume." }
+    StateArchiveStatus:
+      allOf:
+        - { $ref: "#/components/schemas/StateArchivePolicy" }
+        - type: object
+          required: [retentionDays, usedBytes, fileBytes, status, spaces]
+          properties:
+            retentionDays: { type: integer, const: 30 }
+            usedBytes: { type: integer, format: int64, minimum: 0 }
+            fileBytes: { type: integer, format: int64, minimum: 0 }
+            status: { type: string, enum: [ready, held, archiving, unconfigured, unavailable, unsupported] }
+            message: { type: string }
+            effectiveSpaceId: { type: string }
+            lastRunAt: { type: string, format: date-time }
+            lastArchivedAt: { type: string, format: date-time }
+            lastBatchRecords: { type: integer, minimum: 0 }
+            spaces:
+              type: array
+              items:
+                type: object
+                required: [id, name]
+                properties:
+                  id: { type: string }
+                  name: { type: string }
+    LogRetention:
+      type: object
+      required: [limitBytes, usedBytes]
+      properties:
+        limitBytes: { $ref: "#/components/schemas/LogCapacityBytes" }
+        usedBytes:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Bytes of retained job, assignment and build output and encoded node system-event records
     TelemetryIntervalSettings:
       type: object
       required: [intervalSeconds, minimumSeconds, maximumSeconds]
@@ -3048,6 +4510,7 @@ components:
           additionalProperties: { type: integer, format: int64, minimum: 0 }
         cpuTemperatureC: { type: number, format: double, minimum: 0, maximum: 250 }
         cpuTemperatureAvailable: { type: boolean }
+        cpuSensorTemperatures: { type: object, maxProperties: 512, additionalProperties: { type: number }, description: CPU sensor readings keyed by identifier. Tctl is a cooling-control value in degrees. Tdie and other physical temperature channels measure Celsius. }
         cpuTemperatureSource: { type: string, maxLength: 128, description: Read-only provider such as hwmon/thermal-zone, ipmi, or redfish. }
         cpuTemperatureConfidence: { type: string, enum: [high, medium, low] }
         gpuTemperatureC: { type: number, format: double, minimum: 0, maximum: 250 }
@@ -3110,6 +4573,7 @@ components:
         targetAddress: { type: string }
         capacityBits: { type: integer, format: int64, minimum: 0, description: Source-interface line rate reported by native inventory. }
         observedBits: { type: integer, format: int64, minimum: 0, description: Current source-interface aggregate bits per second; latest snapshot only. }
+        counterObservedAt: { type: string, format: date-time, description: Timestamp of the latest counter sample contributing to interface health. }
         observedPacketsPerSecond: { type: number, format: double, minimum: 0, description: Current source-interface aggregate packets per second; latest snapshot only. }
         droppedPacketsPerSecond: { type: number, format: double, minimum: 0, description: Current source-interface RX and TX dropped packets per second; latest snapshot only. }
         errorPacketsPerSecond: { type: number, format: double, minimum: 0, description: Current source-interface RX and TX error packets per second; latest snapshot only. }

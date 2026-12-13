@@ -1,6 +1,7 @@
 package bolt
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"sort"
@@ -16,6 +17,7 @@ func (store *Store) PutNodeHealth(ctx context.Context, snapshot domain.NodeHealt
 		return err
 	}
 	return store.database.Update(func(tx *bbolt.Tx) error {
+		tx.OnCommit(func() { store.fleet.Changed(snapshot.NodeID) })
 		bucket := tx.Bucket(hostHealthBucket)
 		if encoded := bucket.Get([]byte(snapshot.NodeID)); encoded != nil {
 			var previous domain.NodeHealthSnapshot
@@ -45,6 +47,9 @@ func (store *Store) PutSystemEvents(ctx context.Context, nodeID string, events [
 }
 
 func putSystemEvents(tx *bbolt.Tx, nodeID string, events []domain.SystemEvent) error {
+	if err := pruneEventReplayIDs(tx, time.Now().UTC()); err != nil {
+		return err
+	}
 	bucket, err := tx.Bucket(systemEventsBucket).CreateBucketIfNotExists([]byte(nodeID))
 	if err != nil {
 		return err
@@ -56,6 +61,22 @@ func putSystemEvents(tx *bbolt.Tx, nodeID string, events []domain.SystemEvent) e
 		data, err := json.Marshal(event)
 		if err != nil {
 			return err
+		}
+		alreadyEvicted, err := trackEvent(tx, nodeID, event.ID, event, data)
+		if err != nil {
+			return err
+		}
+		if alreadyEvicted {
+			continue
+		}
+		if event.Kind == "error" {
+			nodeName := nodeID
+			if node, err := nodeFromBucket(tx, nodeID); err == nil && node.Name != "" {
+				nodeName = node.Name
+			}
+			if err := enqueueMail(tx, domain.MailHardware, nodeID+"/"+event.ID, "", "", "硬件故障 / Hardware error", event.Message, time.Now().UTC(), domain.MailEventData{Fields: map[string]string{"node": nodeName}}); err != nil {
+				return err
+			}
 		}
 		if err := bucket.Put([]byte(event.ID), data); err != nil {
 			return err
@@ -94,11 +115,14 @@ func putSystemEvents(tx *bbolt.Tx, nodeID string, events []domain.SystemEvent) e
 		return err
 	}
 	for _, key := range remove {
+		if err := dropLogEntry(tx, logKey('e', nodeID, string(key))); err != nil {
+			return err
+		}
 		if err := bucket.Delete(key); err != nil {
 			return err
 		}
 	}
-	return nil
+	return applyLogBudget(tx)
 }
 
 func (store *Store) GetNodeHealth(ctx context.Context, nodeID string) (domain.NodeHealthSnapshot, error) {
@@ -231,4 +255,22 @@ func (store *Store) GetBMCAction(ctx context.Context, id string) (domain.BMCActi
 		return json.Unmarshal(data, &value)
 	})
 	return value, err
+}
+
+func (store *Store) RegisteredNodeHealth(ctx context.Context, ids []string) (map[string]json.RawMessage, error) {
+	result := make(map[string]json.RawMessage, len(ids))
+	err := store.database.View(func(tx *bbolt.Tx) error {
+		nodes, health := tx.Bucket(nodesBucket), tx.Bucket(hostHealthBucket)
+		for _, id := range ids {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			key := []byte(id)
+			if nodes.Get(key) != nil {
+				result[id] = bytes.Clone(health.Get(key))
+			}
+		}
+		return nil
+	})
+	return result, err
 }

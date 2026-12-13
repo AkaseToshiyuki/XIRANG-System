@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/xirang-grid/xirang/internal/domain"
 	"golang.org/x/crypto/argon2"
@@ -47,6 +48,7 @@ var builtInRoles = []domain.Role{
 }
 
 type AccessRepository interface {
+	GetAPIToken(context.Context, string) (domain.APIToken, error)
 	CreateAPIToken(context.Context, domain.APIToken, [sha256.Size]byte, domain.AuditEvent) error
 	GetAPITokenByDigest(context.Context, [sha256.Size]byte) (domain.APIToken, error)
 	ListAPITokens(context.Context) ([]domain.APIToken, error)
@@ -54,6 +56,9 @@ type AccessRepository interface {
 }
 
 type AccountRepository interface {
+	ListDirectoryUsers(context.Context) ([]domain.User, error)
+	RemoveRetiredDirectoryEntry(context.Context, string, string, uint32, domain.AuditEvent) error
+	RequestRetiredDataPurge(context.Context, string, string, uint32, domain.AuditEvent) error
 	HasUsers(context.Context) (bool, error)
 	CreateFirstUser(context.Context, domain.User, string, domain.AuditEvent) error
 	CreateUser(context.Context, domain.User, string, domain.AuditEvent) (domain.User, error)
@@ -75,9 +80,10 @@ type OIDCVerifier interface {
 }
 
 type OIDCClaims struct {
-	Subject string
-	Name    string
-	Groups  []string
+	ExpiresAt time.Time
+	Subject   string
+	Name      string
+	Groups    []string
 }
 
 type AccessService struct {
@@ -186,7 +192,7 @@ func (service *AccessService) CreateToken(ctx context.Context, name, role string
 	// natural expiry. A bootstrap actor has no account and stays unbound.
 	token := domain.APIToken{
 		ID: "api_" + base64.RawURLEncoding.EncodeToString(idBytes), Name: name, Role: role,
-		Subject: actor.Subject, UserID: actor.UserID, CreatedAt: now, ExpiresAt: now.Add(ttl),
+		CredentialGeneration: actor.CredentialGeneration, Subject: actor.Subject, UserID: actor.UserID, CreatedAt: now, ExpiresAt: now.Add(ttl),
 	}
 	if err := service.repository.CreateAPIToken(ctx, token, sha256.Sum256([]byte(secret)), domain.AuditEvent{
 		ID: "api_token_created_" + token.ID, ActorType: actor.AuthMethod, ActorID: actor.Subject,
@@ -199,6 +205,7 @@ func (service *AccessService) CreateToken(ctx context.Context, name, role string
 }
 
 type LocalCredentials struct {
+	Email       string `json:"email,omitempty"`
 	Username    string `json:"username"`
 	Password    string `json:"password"`
 	DisplayName string `json:"displayName,omitempty"`
@@ -277,21 +284,21 @@ func (service *AccessService) PutAccessSettings(ctx context.Context, defaultGrou
 	return settings, err
 }
 
-func (service *AccessService) Login(ctx context.Context, username, password string) (CreatedAPIToken, error) {
+func (service *AccessService) verifyLocalPassword(ctx context.Context, username, password string) (domain.User, error) {
 	if service.accounts == nil {
-		return CreatedAPIToken{}, ErrUnauthorized
+		return domain.User{}, ErrUnauthorized
 	}
 	// The backoff is keyed by the submitted name, whether or not an account
 	// exists under it, so a locked-out name reveals nothing about who is real.
 	attemptKey := strings.ToLower(strings.TrimSpace(username))
 	if err := service.checkLoginBackoff(attemptKey); err != nil {
-		return CreatedAPIToken{}, err
+		return domain.User{}, err
 	}
 	select {
 	case service.passwordSlots <- struct{}{}:
 		defer func() { <-service.passwordSlots }()
 	case <-ctx.Done():
-		return CreatedAPIToken{}, ErrUnauthorized
+		return domain.User{}, ErrUnauthorized
 	}
 	user, passwordHash, err := service.accounts.GetUserByUsername(ctx, username)
 	if err != nil {
@@ -300,9 +307,34 @@ func (service *AccessService) Login(ctx context.Context, username, password stri
 	passwordValid := verifyPassword(password, passwordHash)
 	if err != nil || !passwordValid || user.Status != domain.UserStatusActive {
 		service.recordLoginFailure(attemptKey)
-		return CreatedAPIToken{}, ErrUnauthorized
+		return domain.User{}, ErrUnauthorized
 	}
 	service.clearLoginFailures(attemptKey)
+	return user, nil
+}
+
+// VerifyAccountPassword reauthenticates the immutable owner of a terminal ticket.
+// It shares the login backoff and Argon2 budget and never creates a login session.
+func (service *AccessService) VerifyAccountPassword(ctx context.Context, userID, password string) error {
+	if service.accounts == nil || userID == "" || password == "" || len(password) > 4096 {
+		return ErrUnauthorized
+	}
+	owner, _, err := service.accounts.GetUser(ctx, userID)
+	if err != nil {
+		return ErrUnauthorized
+	}
+	user, err := service.verifyLocalPassword(ctx, owner.Username, password)
+	if err != nil || user.ID != userID {
+		return ErrUnauthorized
+	}
+	return nil
+}
+
+func (service *AccessService) Login(ctx context.Context, username, password string) (CreatedAPIToken, error) {
+	user, err := service.verifyLocalPassword(ctx, username, password)
+	if err != nil {
+		return CreatedAPIToken{}, err
+	}
 	randomBytes, idBytes := make([]byte, 32), make([]byte, 12)
 	if _, err := rand.Read(randomBytes); err != nil {
 		return CreatedAPIToken{}, err
@@ -314,7 +346,7 @@ func (service *AccessService) Login(ctx context.Context, username, password stri
 	now := service.now().UTC()
 	token := domain.APIToken{
 		ID: "session_" + base64.RawURLEncoding.EncodeToString(idBytes), Name: "web session",
-		Role: user.Role, Subject: user.Username, UserID: user.ID, CreatedAt: now, ExpiresAt: now.Add(12 * time.Hour),
+		CredentialGeneration: user.CredentialGeneration, Role: user.Role, Subject: user.Username, UserID: user.ID, CreatedAt: now, ExpiresAt: now.Add(12 * time.Hour),
 		Interactive: true, AuthMethod: "local_password",
 	}
 	if err := service.repository.CreateAPIToken(ctx, token, sha256.Sum256([]byte(secret)), domain.AuditEvent{
@@ -386,11 +418,11 @@ func (service *AccessService) ListUsers(ctx context.Context) ([]domain.User, err
 	if service.accounts == nil {
 		return nil, ErrInvalid
 	}
-	return service.accounts.ListUsers(ctx)
+	return service.accounts.ListDirectoryUsers(ctx)
 }
 
 func (service *AccessService) UpdateUser(ctx context.Context, id string, status domain.UserStatus, role string, actor domain.Principal) (domain.User, error) {
-	if service.accounts == nil || (status != "" && status != domain.UserStatusActive && status != domain.UserStatusRejected && status != domain.UserStatusDisabled) ||
+	if service.accounts == nil || (status != "" && status != domain.UserStatusActive && status != domain.UserStatusRejected && status != domain.UserStatusDisabled && status != domain.UserStatusRetired) ||
 		(role != "" && role != "user" && role != "admin") {
 		return domain.User{}, ErrInvalid
 	}
@@ -426,6 +458,32 @@ func (service *AccessService) UpdateUser(ctx context.Context, id string, status 
 		ID: "user_updated_" + id + "_" + strconv.FormatInt(now.UnixNano(), 10), ActorType: actor.AuthMethod, ActorID: actor.Subject,
 		Action: "access.user.updated", TargetKind: "user", TargetID: id, Outcome: "succeeded", OccurredAt: now,
 	})
+}
+
+func (service *AccessService) RemoveRetiredDirectoryEntry(ctx context.Context, id, username string, uid uint32, actor domain.Principal) error {
+	if actor.Role != "admin" {
+		return ErrForbidden
+	}
+	if service.accounts == nil || !domain.ValidInteractiveID(id) || username == "" || uid <= domain.ComputeGID || uid > domain.MaxComputeUID {
+		return ErrInvalid
+	}
+	return service.accounts.RemoveRetiredDirectoryEntry(ctx, id, username, uid, domain.AuditEvent{ID: "retired_directory_remove_" + id, ActorType: actor.AuthMethod, ActorID: actor.Subject, Action: "access.user.remove_directory_entry", TargetKind: "user", TargetID: id, Outcome: "succeeded", OccurredAt: service.now().UTC()})
+}
+
+// RequestRetiredDataPurge records explicit administrator intent separately from
+// retirement. Retries use the same permanently reserved Unix identity.
+func (service *AccessService) RequestRetiredDataPurge(ctx context.Context, id, username string, uid uint32, actor domain.Principal) error {
+	if actor.Role != "admin" {
+		return ErrForbidden
+	}
+	if !domain.ValidInteractiveID(id) || username == "" || uid <= domain.ComputeGID || uid > domain.MaxComputeUID {
+		return ErrInvalid
+	}
+	if service.accounts == nil {
+		return ErrInvalid
+	}
+	now := service.now().UTC()
+	return service.accounts.RequestRetiredDataPurge(ctx, id, username, uid, domain.AuditEvent{ID: "retired_data_purge_" + id, ActorType: actor.AuthMethod, ActorID: actor.Subject, Action: "access.user.purge_retired_data", TargetKind: "user", TargetID: id, Outcome: "requested", OccurredAt: now})
 }
 
 // ensureAnotherAdministratorRemains refuses a change that would leave the
@@ -556,18 +614,27 @@ func (service *AccessService) ResolveUserGroupPolicy(ctx context.Context, groupI
 		if err != nil {
 			return EffectiveGroupPolicy{}, err
 		}
-		policy.Disabled = policy.Disabled || group.Disabled
-		policy.ResourceQuota.MilliCPU = minimumPositive(policy.ResourceQuota.MilliCPU, group.ResourceQuota.MilliCPU)
-		policy.ResourceQuota.MemoryBytes = minimumPositive(policy.ResourceQuota.MemoryBytes, group.ResourceQuota.MemoryBytes)
-		policy.ResourceQuota.EphemeralStorageBytes = minimumPositive(policy.ResourceQuota.EphemeralStorageBytes, group.ResourceQuota.EphemeralStorageBytes)
-		for name, quantity := range group.ResourceQuota.Devices {
-			policy.ResourceQuota.Devices[name] = minimumPositive(policy.ResourceQuota.Devices[name], quantity)
-		}
-		policy.StorageQuotaBytes = minimumPositive(policy.StorageQuotaBytes, group.StorageQuotaBytes)
-		policy.MaxConcurrentJobs = int32(minimumPositive(int64(policy.MaxConcurrentJobs), int64(group.MaxConcurrentJobs)))
-		policy.MaxJobTimeoutSeconds = minimumPositive(policy.MaxJobTimeoutSeconds, group.MaxJobTimeoutSeconds)
+		policy.IncludeGroup(group)
 	}
 	return policy, nil
+}
+
+// IncludeGroup applies the same most-restrictive limits to API previews and
+// to admission inside the store transaction.
+func (policy *EffectiveGroupPolicy) IncludeGroup(group domain.UserGroup) {
+	if policy.ResourceQuota.Devices == nil {
+		policy.ResourceQuota.Devices = map[string]int64{}
+	}
+	policy.Disabled = policy.Disabled || group.Disabled
+	policy.ResourceQuota.MilliCPU = minimumPositive(policy.ResourceQuota.MilliCPU, group.ResourceQuota.MilliCPU)
+	policy.ResourceQuota.MemoryBytes = minimumPositive(policy.ResourceQuota.MemoryBytes, group.ResourceQuota.MemoryBytes)
+	policy.ResourceQuota.EphemeralStorageBytes = minimumPositive(policy.ResourceQuota.EphemeralStorageBytes, group.ResourceQuota.EphemeralStorageBytes)
+	for name, quantity := range group.ResourceQuota.Devices {
+		policy.ResourceQuota.Devices[name] = minimumPositive(policy.ResourceQuota.Devices[name], quantity)
+	}
+	policy.StorageQuotaBytes = minimumPositive(policy.StorageQuotaBytes, group.StorageQuotaBytes)
+	policy.MaxConcurrentJobs = int32(minimumPositive(int64(policy.MaxConcurrentJobs), int64(group.MaxConcurrentJobs)))
+	policy.MaxJobTimeoutSeconds = minimumPositive(policy.MaxJobTimeoutSeconds, normalizedMaxJobTimeout(group.MaxJobTimeoutSeconds))
 }
 
 func minimumPositive(current, candidate int64) int64 {
@@ -623,7 +690,8 @@ func normalizedMaxJobTimeout(seconds int64) int64 {
 func (service *AccessService) newLocalUser(ctx context.Context, credentials LocalCredentials, role string, status domain.UserStatus) (domain.User, string, error) {
 	username := strings.ToLower(strings.TrimSpace(credentials.Username))
 	displayName := strings.TrimSpace(credentials.DisplayName)
-	if !validUsername(username) || len(displayName) > 128 {
+	email, emailErr := domain.Mailbox(credentials.Email)
+	if emailErr != nil || !validUsername(username) || len(displayName) > 128 {
 		return domain.User{}, "", ErrInvalid
 	}
 	select {
@@ -643,7 +711,7 @@ func (service *AccessService) newLocalUser(ctx context.Context, credentials Loca
 	now := service.now().UTC()
 	return domain.User{
 		ID: "user_" + base64.RawURLEncoding.EncodeToString(idBytes), Username: username,
-		DisplayName: displayName, Role: role, Status: status, CreatedAt: now, UpdatedAt: now,
+		Email: email, DisplayName: displayName, Role: role, Status: status, CreatedAt: now, UpdatedAt: now,
 	}, hash, nil
 }
 
@@ -723,7 +791,7 @@ func (service *AccessService) Authenticate(ctx context.Context, bearer string) (
 		permissions = append(permissions, permission)
 	}
 	sort.Strings(permissions)
-	return domain.Principal{Subject: claims.Subject, DisplayName: claims.Name, Role: role.Name, Permissions: permissions, AuthMethod: "oidc"}, nil
+	return domain.Principal{Subject: claims.Subject, DisplayName: claims.Name, Role: role.Name, Permissions: permissions, AuthMethod: "oidc", CredentialExpiresAt: claims.ExpiresAt}, nil
 }
 
 func (service *AccessService) authenticateToken(ctx context.Context, bearer string, oneUseOnly bool) (domain.Principal, domain.APIToken, error) {
@@ -742,7 +810,7 @@ func (service *AccessService) authenticateToken(ctx context.Context, bearer stri
 			return domain.Principal{}, domain.APIToken{}, ErrUnauthorized
 		}
 		account, _, err = service.accounts.GetUser(ctx, token.UserID)
-		if err != nil || account.Status != domain.UserStatusActive {
+		if err != nil || account.Status != domain.UserStatusActive || token.CredentialGeneration != account.CredentialGeneration {
 			return domain.Principal{}, domain.APIToken{}, ErrUnauthorized
 		}
 		accountRole := roleByName(account.Role)
@@ -776,7 +844,7 @@ func (service *AccessService) authenticateToken(ctx context.Context, bearer stri
 	// Consumption and its audit record must commit before a principal is issued.
 	// The transaction checks the current row, so competing services cannot both
 	// authenticate the same token or race past an explicit revocation.
-	_, err = service.repository.UpdateAPIToken(ctx, token.ID, func(current *domain.APIToken) error {
+	token, err = service.repository.UpdateAPIToken(ctx, token.ID, func(current *domain.APIToken) error {
 		if current.RevokedAt != nil || !service.now().Before(current.ExpiresAt) ||
 			(!current.Interactive && current.LastUsedAt != nil) {
 			return ErrUnauthorized
@@ -787,8 +855,35 @@ func (service *AccessService) authenticateToken(ctx context.Context, bearer stri
 	if err != nil {
 		return domain.Principal{}, domain.APIToken{}, err
 	}
-	return domain.Principal{UserID: token.UserID, Subject: token.Subject, DisplayName: account.DisplayName,
+	return domain.Principal{CredentialExpiresAt: token.ExpiresAt, TokenID: token.ID, SourceTokenID: token.SourceTokenID, CredentialGeneration: token.CredentialGeneration, UserID: token.UserID, Subject: token.Subject, DisplayName: account.DisplayName,
 		Role: role.Name, Permissions: role.Permissions, AuthMethod: method, GroupIDs: account.GroupIDs}, token, nil
+}
+
+// CheckTerminalAuthority validates the credential behind a ticket without consuming it again.
+func (service *AccessService) CheckTerminalAuthority(ctx context.Context, actor domain.Principal, management bool) error {
+	if !actor.CredentialExpiresAt.IsZero() && !service.now().Before(actor.CredentialExpiresAt) {
+		return ErrUnauthorized
+	}
+	if actor.TokenID != "" {
+		token, err := service.repository.GetAPIToken(ctx, actor.TokenID)
+		if err != nil || token.RevokedAt != nil || !service.now().Before(token.ExpiresAt) {
+			return ErrUnauthorized
+		}
+	}
+	if actor.UserID == "" {
+		return nil
+	}
+	if service.accounts == nil {
+		return ErrUnauthorized
+	}
+	account, _, err := service.accounts.GetUser(ctx, actor.UserID)
+	if err != nil || account.Status != domain.UserStatusActive || account.CredentialGeneration != actor.CredentialGeneration {
+		return ErrUnauthorized
+	}
+	if management && account.Role != "admin" {
+		return ErrForbidden
+	}
+	return nil
 }
 
 // ExchangeToken consumes an API token once and creates a separate console
@@ -817,7 +912,7 @@ func (service *AccessService) ExchangeToken(ctx context.Context, bearer string) 
 		expiresAt = source.ExpiresAt
 	}
 	token := domain.APIToken{ID: "session_" + base64.RawURLEncoding.EncodeToString(idBytes), Name: "token session",
-		Role: principal.Role, Subject: source.Subject, UserID: source.UserID, CreatedAt: now, ExpiresAt: expiresAt,
+		SourceTokenID: source.ID, CredentialGeneration: source.CredentialGeneration, Role: principal.Role, Subject: source.Subject, UserID: source.UserID, CreatedAt: now, ExpiresAt: expiresAt,
 		Interactive: true, AuthMethod: "api_token", PermissionCeiling: append([]string(nil), principal.Permissions...)}
 	if err := service.repository.CreateAPIToken(ctx, token, sha256.Sum256([]byte(secret)), domain.AuditEvent{
 		ID: "token_login_" + token.ID, ActorType: "api_token", ActorID: source.Subject,
@@ -963,4 +1058,26 @@ func (service *AccessService) ValidateRole(name string) error {
 		return fmt.Errorf("%w: unknown role", ErrInvalid)
 	}
 	return nil
+}
+
+func (service *AccessService) SetMyDisplayName(ctx context.Context, actor domain.Principal, name string) (string, error) {
+	if service.accounts == nil || actor.AuthMethod != "local_password" || actor.UserID == "" {
+		return "", ErrForbidden
+	}
+	name = strings.TrimSpace(name)
+	if len(name) > 128 || strings.IndexFunc(name, unicode.IsControl) >= 0 {
+		return "", ErrInvalid
+	}
+	now := service.now().UTC()
+	saved, err := service.accounts.UpdateUser(ctx, actor.UserID, func(u *domain.User) error {
+		if u.Status != domain.UserStatusActive || u.CredentialGeneration != actor.CredentialGeneration {
+			return ErrForbidden
+		}
+		if name == "" {
+			name = u.Username
+		}
+		u.DisplayName, u.UpdatedAt = name, now
+		return nil
+	}, domain.AuditEvent{ID: "profile_updated_" + actor.UserID + "_" + strconv.FormatInt(now.UnixNano(), 10), ActorType: actor.AuthMethod, ActorID: actor.Subject, Action: "access.profile.updated", TargetKind: "user", TargetID: actor.UserID, Outcome: "succeeded", OccurredAt: now})
+	return saved.DisplayName, err
 }

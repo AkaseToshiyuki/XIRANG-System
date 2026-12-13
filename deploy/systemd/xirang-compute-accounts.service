@@ -1,0 +1,13 @@
+[Unit]
+Description=XIRANG compute account reconciliation
+After=network-online.target
+ConditionPathExists=/var/lib/xirang-agent/state.json
+
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+ExecStart=/usr/local/bin/xirang-agent sync-compute-accounts --state-dir=/var/lib/xirang-agent
+PrivateTmp=true
+ProtectHome=true
+NoNewPrivileges=true

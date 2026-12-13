@@ -7,7 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
-	"math/big"
+	"fmt"
 	"sort"
 	"strings"
 	"time"
@@ -24,16 +24,26 @@ type Repository interface {
 }
 
 type Service struct {
-	repository Repository
-	now        func() time.Time
+	repository  Repository
+	sharedUsage func() map[string]domain.PersonalSharedUsage
+	now         func() time.Time
 }
 
 func New(repository Repository) *Service {
 	return &Service{repository: repository, now: time.Now}
 }
 
+// WithPersonalSharedUsage adds current directory sizes to dashboard responses.
+// Invoice consumers continue to use the period-only service.
+func (service *Service) WithPersonalSharedUsage(read func() map[string]domain.PersonalSharedUsage) *Service {
+	dashboard := *service
+	dashboard.sharedUsage = read
+	return &dashboard
+}
+
 func (service *Service) Summary(ctx context.Context, from, to, ownerID string) (domain.UsageSummary, error) {
-	if _, _, err := validateRange(from, to); err != nil {
+	start, end, err := validateRange(from, to)
+	if err != nil {
 		return domain.UsageSummary{}, err
 	}
 	usage, err := service.repository.ListDailyUsage(ctx, from, to, strings.TrimSpace(ownerID))
@@ -44,11 +54,40 @@ func (service *Service) Summary(ctx context.Context, from, to, ownerID string) (
 	if err != nil {
 		return domain.UsageSummary{}, err
 	}
-	return summarize(from, to, strings.TrimSpace(ownerID), usage, rates), nil
+	result, err := service.summarize(ctx, from, to, strings.TrimSpace(ownerID), usage, rates)
+	if err != nil {
+		return domain.UsageSummary{}, err
+	}
+	intervals, err := service.billingIntervals(ctx, start, end.Add(24*time.Hour), strings.TrimSpace(ownerID), rates)
+	if err != nil {
+		return domain.UsageSummary{}, err
+	}
+	if err := mergeInteractiveUsage(&result, intervals, rates, start, end.Add(24*time.Hour)); err != nil {
+		return domain.UsageSummary{}, err
+	}
+	shared, err := service.storageCharges(ctx, start, end.Add(24*time.Hour), result.OwnerID, rates)
+	if err != nil {
+		return domain.UsageSummary{}, err
+	}
+	for owner, days := range shared {
+		if err := days.apply(&result, owner); err != nil {
+			return domain.UsageSummary{}, err
+		}
+	}
+	if service.sharedUsage != nil {
+		if sample, ok := service.sharedUsage()[result.OwnerID]; ok {
+			result.PersonalSharedUsage = &sample
+			if result.OwnerName == "" {
+				result.OwnerName = sample.OwnerName
+			}
+		}
+	}
+	return result, nil
 }
 
 func (service *Service) UserSummaries(ctx context.Context, from, to string) ([]domain.UsageSummary, error) {
-	if _, _, err := validateRange(from, to); err != nil {
+	start, end, err := validateRange(from, to)
+	if err != nil {
 		return nil, err
 	}
 	usage, err := service.repository.ListDailyUsage(ctx, from, to, "")
@@ -63,12 +102,67 @@ func (service *Service) UserSummaries(ctx context.Context, from, to string) ([]d
 	for _, item := range usage {
 		grouped[item.OwnerID] = append(grouped[item.OwnerID], item)
 	}
+	interactive := map[string][]domain.InteractiveUsageInterval{}
+	intervals, err := service.billingIntervals(ctx, start, end.Add(24*time.Hour), "", rates)
+	if err != nil {
+		return nil, err
+	}
+	for _, interval := range intervals {
+		interactive[interval.OwnerID] = append(interactive[interval.OwnerID], interval)
+		if _, ok := grouped[interval.OwnerID]; !ok {
+			grouped[interval.OwnerID] = nil
+		}
+	}
+	shared, err := service.storageCharges(ctx, start, end.Add(24*time.Hour), "", rates)
+	if err != nil {
+		return nil, err
+	}
+	for id := range shared {
+		if _, ok := grouped[id]; !ok {
+			grouped[id] = nil
+		}
+	}
+	var samples map[string]domain.PersonalSharedUsage
+	if service.sharedUsage != nil {
+		samples = service.sharedUsage()
+		for id := range samples {
+			if _, ok := grouped[id]; !ok {
+				grouped[id] = nil
+			}
+		}
+	}
 	summaries := make([]domain.UsageSummary, 0, len(grouped))
 	for ownerID, items := range grouped {
-		summaries = append(summaries, summarize(from, to, ownerID, items, rates))
+		summary, err := service.summarize(ctx, from, to, ownerID, items, rates)
+		if err != nil {
+			return nil, err
+		}
+		if err := mergeInteractiveUsage(&summary, interactive[ownerID], rates, start, end.Add(24*time.Hour)); err != nil {
+			return nil, err
+		}
+		if err := shared[ownerID].apply(&summary, ownerID); err != nil {
+			return nil, err
+		}
+		if sample, ok := samples[ownerID]; ok {
+			summary.PersonalSharedUsage = &sample
+			if summary.OwnerName == "" {
+				summary.OwnerName = sample.OwnerName
+			}
+		}
+		summaries = append(summaries, summary)
+	}
+	// Costs in different denominations have no common ordering.
+	currency := ""
+	comparable := true
+	for _, s := range summaries {
+		if s.Currency == "" || (currency != "" && currency != s.Currency) {
+			comparable = false
+			break
+		}
+		currency = s.Currency
 	}
 	sort.Slice(summaries, func(i, j int) bool {
-		if summaries[i].Cost.TotalCostMicros != summaries[j].Cost.TotalCostMicros {
+		if comparable && summaries[i].Cost.TotalCostMicros != summaries[j].Cost.TotalCostMicros {
 			return summaries[i].Cost.TotalCostMicros > summaries[j].Cost.TotalCostMicros
 		}
 		return summaries[i].OwnerID < summaries[j].OwnerID
@@ -116,70 +210,61 @@ func (service *Service) CreateRate(ctx context.Context, rate domain.BillingRate,
 	return rate, nil
 }
 
-func summarize(from, to, ownerID string, usage []domain.DailyUsage, rates []domain.BillingRate) domain.UsageSummary {
+func (service *Service) summarize(ctx context.Context, from, to, ownerID string, usage []domain.DailyUsage, rates []domain.BillingRate) (domain.UsageSummary, error) {
 	result := domain.UsageSummary{OwnerID: ownerID, From: from, To: to, Currency: "CNY", Daily: []domain.DailyUsageCost{}}
-	for _, item := range usage {
+	reader, hasHours := service.repository.(batchBillReader)
+	for _, day := range usage {
+		start, err := time.Parse(time.DateOnly, day.Date)
+		if err != nil {
+			return result, err
+		}
+		var hours map[string]domain.DailyUsage
+		i := sort.Search(len(rates), func(i int) bool { return rates[i].EffectiveAt.After(start) })
+		if hasHours && i < len(rates) && rates[i].EffectiveAt.Before(start.Add(24*time.Hour)) {
+			// Fetch both levels atomically when intra-day prices require detail.
+			day, hours, err = reader.BatchBillDay(ctx, day.Date, day.OwnerID)
+			if err != nil {
+				return result, err
+			}
+		}
 		if result.OwnerName == "" {
-			result.OwnerName = item.OwnerName
+			result.OwnerName = day.OwnerName
 		}
-		rate := rateForDate(item.Date, rates)
-		if rate.Currency != "" {
-			result.Currency = rate.Currency
+		priced, err := priceBatchDay(start, day, hours, rates)
+		if err != nil {
+			return result, err
 		}
-		cost := calculateCost(item, rate)
-		result.Daily = append(result.Daily, domain.DailyUsageCost{DailyUsage: item, Cost: cost})
-		result.CPUUsageMicros += item.CPUUsageMicros
-		result.MemoryByteSeconds += item.MemoryByteSeconds
-		result.GPUDeviceSeconds += item.GPUDeviceSeconds
-		result.WallTimeMillis += item.WallTimeMillis
-		result.WorkspaceByteSeconds += item.WorkspaceByteSeconds
-		if item.PeakWorkspaceBytes > result.PeakWorkspaceBytes {
-			result.PeakWorkspaceBytes = item.PeakWorkspaceBytes
+		row := domain.DailyUsageCost{DailyUsage: day}
+		for currency, cost := range priced.CostsByCurrency {
+			if err := addDailyCharge(&result, &row, currency, cost); err != nil {
+				return result, err
+			}
 		}
-		result.Cost.CPUCostMicros += cost.CPUCostMicros
-		result.Cost.MemoryCostMicros += cost.MemoryCostMicros
-		result.Cost.GPUCostMicros += cost.GPUCostMicros
-		result.Cost.StorageCostMicros += cost.StorageCostMicros
-		result.Cost.TotalCostMicros += cost.TotalCostMicros
+		result.Daily = append(result.Daily, row)
+		for _, counter := range []struct {
+			name   string
+			target *uint64
+			amount uint64
+		}{
+			{"cpuUsageMicros", &result.CPUUsageMicros, day.CPUUsageMicros}, {"memoryByteSeconds", &result.MemoryByteSeconds, day.MemoryByteSeconds},
+			{"gpuDeviceSeconds", &result.GPUDeviceSeconds, day.GPUDeviceSeconds}, {"wallTimeMillis", &result.WallTimeMillis, day.WallTimeMillis},
+			{"workspaceByteSeconds", &result.WorkspaceByteSeconds, day.WorkspaceByteSeconds},
+		} {
+			if err := addCounterChecked(counter.target, counter.amount); err != nil {
+				return result, fmt.Errorf("%w: %s", err, counter.name)
+			}
+		}
+		result.PeakWorkspaceBytes = max(result.PeakWorkspaceBytes, day.PeakWorkspaceBytes)
 	}
-	return result
+	return result, nil
 }
 
-func rateForDate(date string, rates []domain.BillingRate) domain.BillingRate {
-	at, _ := time.Parse("2006-01-02", date)
-	at = at.Add(24*time.Hour - time.Nanosecond)
-	var selected domain.BillingRate
-	for _, rate := range rates {
-		if rate.EffectiveAt.After(at) {
-			break
-		}
-		selected = rate
+func rateAt(at time.Time, rates []domain.BillingRate) domain.BillingRate {
+	i := sort.Search(len(rates), func(i int) bool { return rates[i].EffectiveAt.After(at) })
+	if i == 0 {
+		return domain.BillingRate{}
 	}
-	return selected
-}
-
-func calculateCost(usage domain.DailyUsage, rate domain.BillingRate) domain.UsageCost {
-	cost := domain.UsageCost{
-		CPUCostMicros:     multiplyRatio(usage.CPUUsageMicros, rate.CPUCoreHourMicros, 1_000_000*3600),
-		MemoryCostMicros:  multiplyRatio(usage.MemoryByteSeconds, rate.MemoryGiBHourMicros, (1<<30)*3600),
-		GPUCostMicros:     multiplyRatio(usage.GPUDeviceSeconds, rate.GPUDeviceHourMicros, 3600),
-		StorageCostMicros: multiplyRatio(usage.WorkspaceByteSeconds, rate.StorageGiBDayMicros, (1<<30)*86400),
-	}
-	cost.TotalCostMicros = cost.CPUCostMicros + cost.MemoryCostMicros + cost.GPUCostMicros + cost.StorageCostMicros
-	return cost
-}
-
-func multiplyRatio(quantity uint64, price int64, denominator int64) int64 {
-	if quantity == 0 || price <= 0 || denominator <= 0 {
-		return 0
-	}
-	numerator := new(big.Int).Mul(new(big.Int).SetUint64(quantity), big.NewInt(price))
-	numerator.Add(numerator, big.NewInt(denominator/2))
-	numerator.Quo(numerator, big.NewInt(denominator))
-	if !numerator.IsInt64() {
-		return int64(^uint64(0) >> 1)
-	}
-	return numerator.Int64()
+	return rates[i-1]
 }
 
 func validateRange(from, to string) (time.Time, time.Time, error) {

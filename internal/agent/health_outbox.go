@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -21,6 +22,7 @@ import (
 
 const healthOutboxEvents = 4096
 const healthOutboxBytes = 16 << 20
+const healthEventMaxBytes = 8192
 const healthOutboxAge = 7 * 24 * time.Hour
 
 var healthQueueBucket = []byte("events")
@@ -28,16 +30,21 @@ var healthQueueIndex = []byte("pending-records")
 var healthQueueMeta = []byte("metadata")
 
 type journalCheckpoint struct {
-	Cursors [2]string
-	Gaps    uint64
+	Cursors     [2]string
+	SinceMicros [2]int64
+	Rotations   uint64
+	Skipped     uint64
+	Gaps        uint64
 }
 
 type healthQueueState struct {
-	Journal journalCheckpoint
-	SEL     []string
-	Dropped uint64
-	Bytes   int
-	Count   int
+	Journal       journalCheckpoint
+	SEL           []string
+	SELRead       selCheckpoint
+	ReportedDrops *uint64
+	Dropped       uint64
+	Bytes         int
+	Count         int
 }
 
 type healthOutbox struct {
@@ -132,13 +139,17 @@ func eventRecordKey(event *xirangv1.SystemEvent) []byte {
 	return digest[:]
 }
 
-func (outbox *healthOutbox) capture(report *xirangv1.HostHealthReport, journal journalCheckpoint, now time.Time) (healthQueueState, error) {
+func (outbox *healthOutbox) capture(report *xirangv1.HostHealthReport, checkpoint healthQueueState, now time.Time) (healthQueueState, error) {
 	var committed healthQueueState
 	err := outbox.db.Update(func(tx *bbolt.Tx) error {
 		state, err := readHealthQueueState(tx)
 		if err != nil {
 			return err
 		}
+		// Only repeated snapshots share the tail-window deduplication contract.
+		// An advancing page must reach the controller even if its records
+		// overlapped a prior fallback window. Pending records are keyed below.
+		sameSELCursor := checkpoint.SELRead == state.SELRead
 		previousSEL := make(map[string]bool, len(state.SEL))
 		for _, id := range state.SEL {
 			previousSEL[id] = true
@@ -149,7 +160,7 @@ func (outbox *healthOutbox) capture(report *xirangv1.HostHealthReport, journal j
 		for _, event := range report.Events {
 			if event.Source == "ipmi-sel" {
 				currentSEL = append(currentSEL, event.SourceRecordId)
-				if previousSEL[event.SourceRecordId] {
+				if sameSELCursor && previousSEL[event.SourceRecordId] {
 					continue
 				}
 			}
@@ -161,7 +172,7 @@ func (outbox *healthOutbox) capture(report *xirangv1.HostHealthReport, journal j
 			if err != nil {
 				return err
 			}
-			if len(data) > 8192 {
+			if len(data) > healthEventMaxBytes {
 				return errors.New("health event exceeds queue record limit")
 			}
 			value := make([]byte, 8, 8+len(data))
@@ -185,10 +196,13 @@ func (outbox *healthOutbox) capture(report *xirangv1.HostHealthReport, journal j
 		if len(currentSEL) > 0 {
 			state.SEL = currentSEL
 		}
-		state.Journal = journal
+		state.Journal = checkpoint.Journal
+		state.SELRead = checkpoint.SELRead
 		if err := outbox.prune(tx, &state, now); err != nil {
 			return err
 		}
+		reportedDrops := state.Dropped
+		state.ReportedDrops = &reportedDrops
 		if err := writeHealthQueueState(tx, state); err != nil {
 			return err
 		}
@@ -328,11 +342,115 @@ func (outbox *healthOutbox) acknowledge(batch *pendingHealthBatch, id string) er
 // controllers cannot block collection. A snapshot channel is only a wakeup;
 // events remain on disk until a matching durable acknowledgement arrives.
 type healthWorker struct {
-	collector *hostHealthCollector
-	outbox    *healthOutbox
-	updates   chan struct{}
-	mu        sync.RWMutex
-	latest    *xirangv1.HostHealthReport
+	durableStream atomic.Bool
+	collector     *hostHealthCollector
+	outbox        *healthOutbox
+	updates       chan struct{}
+	mu            sync.RWMutex
+	latest        *xirangv1.HostHealthReport
+}
+
+func outboxHealthSource(before, committed healthQueueState, captureErr error) *xirangv1.HealthSource {
+	source := &xirangv1.HealthSource{Name: "event-outbox", Status: "available"}
+	if captureErr != nil {
+		source.Status, source.Message = "unavailable", "Local event queue write failed; collection checkpoints were not advanced"
+		return source
+	}
+	lastReported := before.Dropped // migration from a cumulative-only checkpoint
+	if before.ReportedDrops != nil {
+		lastReported = *before.ReportedDrops
+	}
+	if committed.Dropped > lastReported {
+		source.Status = "partial"
+	}
+	source.Message = fmt.Sprintf("Durable local event queue; pending=%d; evicted unacknowledged records=%d; journal coverage warnings=%d; SEL coverage warnings=%d", committed.Count, committed.Dropped, committed.Journal.Gaps, committed.SELRead.Gaps)
+	return source
+}
+
+// A busy host can produce more than one journal page per health interval.
+// Commit pages separately so acknowledged delivery can proceed during catch-up.
+// The legacy snapshot (which also includes SEL) stays within its wire limit.
+func (worker *healthWorker) drainJournal(ctx context.Context, report *xirangv1.HostHealthReport, committed healthQueueState) (healthQueueState, error) {
+	if !worker.collector.journalWindow.pending() || !worker.durableStream.Load() {
+		return committed, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	for budget := 31 * journalMatchLimit; budget > 0 && worker.durableStream.Load() && worker.collector.journalWindow.pending(); {
+		// The wire snapshot retains its 64 matches per lane. Local replay
+		// can amortize journalctl startup and fsync over larger pages.
+		limit := min(512, budget, (worker.outbox.maxEvents-committed.Count)/2,
+			(worker.outbox.maxBytes-committed.Bytes)/(2*(healthEventMaxBytes+8)))
+		if ctx.Err() != nil || limit < journalMatchLimit {
+			break
+		}
+		checkpoint := committed
+		worker.collector.journalState = &checkpoint.Journal
+		events, source := worker.collector.readJournalPage(ctx, false, limit)
+		budget -= limit
+		next, err := worker.outbox.capture(&xirangv1.HostHealthReport{Events: events}, checkpoint, time.Now())
+		if err != nil {
+			return committed, err
+		}
+		report.Sources[0] = source
+		committed = next
+	}
+	return committed, nil
+}
+
+// Continue a fixed journal window between full hardware samples. Delivery
+// removes acknowledged records concurrently, so read the current queue depth
+// before each slice. Leave room for the normal health sample if the controller
+// stops acknowledging events during replay.
+func (worker *healthWorker) waitForSample(ctx context.Context, ticks <-chan time.Time, resume bool, onError func(string)) bool {
+	for resume && worker.durableStream.Load() && worker.collector.journalWindow.pending() {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-ticks:
+			return true
+		case <-time.After(time.Second):
+		}
+		state, err := worker.outbox.checkpoint()
+		if err == nil && (state.Count > worker.outbox.maxEvents/2 || state.Bytes > worker.outbox.maxBytes/2) {
+			continue
+		}
+		page := &xirangv1.HostHealthReport{Sources: make([]*xirangv1.HealthSource, 1)}
+		committed := state
+		if err == nil {
+			committed, err = worker.drainJournal(ctx, page, state)
+		}
+		if ctx.Err() != nil {
+			return false
+		}
+		if err == nil && (page.Sources[0] == nil || worker.collector.journalWindow.pending() && page.Sources[0].Message == journalCatchUp) {
+			continue // event batches are delivered independently of health snapshots
+		}
+		worker.mu.Lock()
+		report := proto.Clone(worker.latest).(*xirangv1.HostHealthReport)
+		if page.Sources[0] != nil {
+			report.Sources[0] = page.Sources[0]
+		}
+		report.Sources[len(report.Sources)-1] = outboxHealthSource(state, committed, err)
+		worker.latest = report
+		worker.mu.Unlock()
+		select {
+		case worker.updates <- struct{}{}:
+		default:
+		}
+		if err != nil {
+			if onError != nil {
+				onError("host event queue failed; check protected state directory and available disk space")
+			}
+			break
+		}
+	}
+	select {
+	case <-ctx.Done():
+		return false
+	case <-ticks:
+		return true
+	}
 }
 
 func (worker *healthWorker) run(ctx context.Context, interval time.Duration, onError func(string)) {
@@ -342,18 +460,18 @@ func (worker *healthWorker) run(ctx context.Context, interval time.Duration, onE
 		state, err := worker.outbox.checkpoint()
 		if err == nil {
 			worker.collector.journalState = &state.Journal
+			worker.collector.selState = &state.SELRead
 			report := worker.collector.collect(ctx)
 			if ctx.Err() != nil {
 				return
 			}
-			committed, captureErr := worker.outbox.capture(report, state.Journal, time.Now())
-			source := &xirangv1.HealthSource{Name: "event-outbox", Status: "available", Message: fmt.Sprintf("Durable local event queue; pending=%d; evicted unacknowledged records=%d; journal coverage warnings=%d", committed.Count, committed.Dropped, committed.Journal.Gaps)}
-			if committed.Dropped > 0 || committed.Journal.Gaps > 0 {
-				source.Status = "partial"
+			committed, captureErr := worker.outbox.capture(report, state, time.Now())
+			if captureErr == nil {
+				committed, captureErr = worker.drainJournal(ctx, report, committed)
 			}
+			source := outboxHealthSource(state, committed, captureErr)
 			if captureErr != nil {
 				err = captureErr
-				source.Status, source.Message = "unavailable", "Local event queue write failed; journal cursor was not advanced"
 			}
 			report.Sources = append(report.Sources, source)
 			worker.mu.Lock()
@@ -375,10 +493,8 @@ func (worker *healthWorker) run(ctx context.Context, interval time.Duration, onE
 		if err != nil && onError != nil {
 			onError("host event queue failed; check protected state directory and available disk space")
 		}
-		select {
-		case <-ctx.Done():
+		if !worker.waitForSample(ctx, ticker.C, err == nil, onError) {
 			return
-		case <-ticker.C:
 		}
 	}
 }

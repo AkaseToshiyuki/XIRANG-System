@@ -3,6 +3,8 @@ package jobspec
 
 import (
 	"bufio"
+	"crypto/ed25519"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -15,24 +17,26 @@ import (
 )
 
 type Spec struct {
-	ProjectID        string
-	Queue            string
-	Priority         int32
-	MaxAttempts      int32
-	Artifact         domain.NativeArtifact
-	Application      string
-	Arguments        []string
-	WorkingDirectory string
-	Environment      map[string]string
-	Resources        domain.ResourceVector
-	Parallel         domain.ParallelSpec
-	Timeout          time.Duration
-	ArrayIndices     []int32
-	BatchSpaceID     string
-	BatchPath        string
-	BatchArgument    string
-	BatchNodes       int
-	Dependencies     []domain.JobDependency
+	MinimumNetworkBits int64
+	ProjectID          string
+	Queue              string
+	Priority           int32
+	MaxAttempts        int32
+	Artifact           domain.NativeArtifact
+	Application        string
+	Arguments          []string
+	WorkingDirectory   string
+	Environment        map[string]string
+	Resources          domain.ResourceVector
+	Parallel           domain.ParallelSpec
+	Timeout            time.Duration
+	ArrayIndices       []int32
+	BatchSpaceID       string
+	BatchPath          string
+	BatchArgument      string
+	BatchNodes         int
+	BatchConcurrency   int32
+	Dependencies       []domain.JobDependency
 }
 
 func Parse(reader io.Reader) (Spec, error) {
@@ -62,7 +66,7 @@ func Parse(reader io.Reader) (Spec, error) {
 	if err := scanner.Err(); err != nil {
 		return Spec{}, err
 	}
-	directArtifact := spec.Artifact.URI != "" || spec.Artifact.SHA256 != "" || spec.Artifact.Architecture != "" || spec.Artifact.Entrypoint != ""
+	directArtifact := len(spec.Artifact.Signature) > 0 || spec.Artifact.URI != "" || spec.Artifact.SHA256 != "" || spec.Artifact.Architecture != "" || spec.Artifact.Entrypoint != ""
 	if (spec.Application == "") == !directArtifact {
 		return Spec{}, errors.New("declare either application or artifact, sha256, architecture, and entrypoint")
 	}
@@ -72,6 +76,9 @@ func Parse(reader io.Reader) (Spec, error) {
 	batch := spec.BatchSpaceID != "" || spec.BatchPath != "" || spec.BatchArgument != "" || spec.BatchNodes != 0
 	if batch && (spec.BatchSpaceID == "" || spec.BatchPath == "" || spec.BatchNodes < 1) {
 		return Spec{}, errors.New("batch_space, batch_file, and batch_nodes are required together")
+	}
+	if spec.BatchConcurrency != 0 && !batch && len(spec.ArrayIndices) == 0 {
+		return Spec{}, errors.New("batch_concurrency requires batch_file or array")
 	}
 	if batch && len(spec.ArrayIndices) > 0 {
 		return Spec{}, errors.New("batch_file and array cannot be combined")
@@ -97,6 +104,12 @@ func apply(spec *Spec, key, value string) error {
 		spec.Application = value
 	case key == "sha256":
 		spec.Artifact.SHA256 = value
+	case key == "signature":
+		signature, err := base64.StdEncoding.Strict().DecodeString(value)
+		if err != nil || len(signature) != ed25519.SignatureSize {
+			return errors.New("signature must be a base64 Ed25519 signature")
+		}
+		spec.Artifact.Signature = signature
 	case key == "architecture":
 		spec.Artifact.Architecture = value
 	case key == "abi":
@@ -137,6 +150,12 @@ func apply(spec *Spec, key, value string) error {
 		spec.BatchPath = value
 	case key == "batch_arg":
 		spec.BatchArgument = value
+	case key == "batch_concurrency":
+		n, err := strconv.ParseInt(value, 10, 32)
+		if err != nil || n < 1 || n > 1000 {
+			return errors.New("batch_concurrency must be between 1 and 1000")
+		}
+		spec.BatchConcurrency = int32(n)
 	case key == "batch_nodes":
 		number, err := strconv.ParseInt(value, 10, 32)
 		if err != nil || number < 1 || number > 128 {
@@ -161,6 +180,12 @@ func apply(spec *Spec, key, value string) error {
 			return err
 		}
 		spec.Resources.MemoryBytes = number
+	case key == "min_network_mbps":
+		n, err := strconv.ParseInt(value, 10, 64)
+		if err != nil || n < 0 || n > math.MaxInt64/1_000_000 {
+			return errors.New("min_network_mbps must be a nonnegative whole number of Mbit/s")
+		}
+		spec.MinimumNetworkBits = n * 1_000_000
 	case key == "nodes":
 		number, err := strconv.ParseInt(value, 10, 32)
 		if err != nil || number < 1 || number > 128 {

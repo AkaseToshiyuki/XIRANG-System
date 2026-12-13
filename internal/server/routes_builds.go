@@ -1,17 +1,58 @@
 package server
 
 import (
+	"context"
 	"net/http"
 	"strconv"
 	"time"
 
 	buildmanager "github.com/xirang-grid/xirang/internal/build"
-
 	"github.com/xirang-grid/xirang/internal/domain"
 	"github.com/xirang-grid/xirang/internal/identity"
 )
 
+type softwareManager interface {
+	ListSoftware(context.Context, string) ([]buildmanager.Software, error)
+	RegisterSoftware(context.Context, buildmanager.SoftwareRegistration, domain.Principal) (buildmanager.Software, error)
+}
+
 func registerBuildRoutes(mux *http.ServeMux, manager BuildManager, adminToken string) {
+	catalog, available := manager.(softwareManager)
+	mux.HandleFunc("GET /api/v1/software", requireAuthenticated(adminToken, func(w http.ResponseWriter, r *http.Request) {
+		if !available {
+			writeJSON(w, http.StatusOK, map[string]any{"items": []buildmanager.Software{}})
+			return
+		}
+		items, err := catalog.ListSoftware(r.Context(), r.URL.Query().Get("application"))
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": items})
+	}))
+	mux.HandleFunc("POST /api/v1/software", requireAuthenticated(adminToken, func(w http.ResponseWriter, r *http.Request) {
+		if requestPrincipal(r).Role != "admin" {
+			writeError(w, identity.ErrForbidden)
+			return
+		}
+		if !available {
+			writeError(w, buildmanager.ErrUnavailable)
+			return
+		}
+		var input buildmanager.SoftwareRegistration
+		if err := decodeJSON(w, r, &input); err != nil {
+			writeError(w, err)
+			return
+		}
+		finish := storageResponseWindow(http.NewResponseController(w))
+		item, err := catalog.RegisterSoftware(r.Context(), input, requestPrincipal(r))
+		finish()
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusCreated, item)
+	}))
 	mux.HandleFunc("GET /api/v1/build-retention", requireAuthenticated(adminToken, func(writer http.ResponseWriter, _ *http.Request) {
 		policy := manager.RetentionPolicy()
 		writeJSON(writer, http.StatusOK, map[string]any{"maximumRecords": policy.MaximumRecords, "maximumAgeSeconds": int64(policy.MaximumAge / time.Second), "preserveSuccessfulBuilds": policy.PreserveSuccessfulBuilds})
@@ -112,6 +153,8 @@ func registerBuildRoutes(mux *http.ServeMux, manager BuildManager, adminToken st
 			writeError(writer, err)
 			return
 		}
+		// Submitting pins and hashes the selected tree before acknowledging it.
+		finish := storageResponseWindow(http.NewResponseController(writer))
 		build, err := manager.Submit(request.Context(), domain.BuildRecipe{
 			Name: payload.Name, SourcePath: payload.SourcePath, SourceSHA256: payload.SourceSHA256,
 			Application: payload.Application, Variant: payload.Variant, RuntimeNodeIDs: payload.RuntimeNodeIDs,
@@ -124,6 +167,7 @@ func registerBuildRoutes(mux *http.ServeMux, manager BuildManager, adminToken st
 			Toolchain:   payload.Toolchain, Environment: payload.Environment, MilliCPU: payload.MilliCPU,
 			MemoryBytes: payload.MemoryBytes, Timeout: time.Duration(payload.TimeoutSeconds) * time.Second,
 		}, requestPrincipal(request))
+		finish()
 		if err != nil {
 			writeError(writer, err)
 			return

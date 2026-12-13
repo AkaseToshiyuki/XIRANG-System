@@ -2,6 +2,7 @@ package controlstream
 
 import (
 	"errors"
+	"net/netip"
 	"sync"
 
 	xirangv1 "github.com/xirang-grid/xirang/gen/xirang/v1"
@@ -15,9 +16,10 @@ var ErrCommandQueueFull = errors.New("node command queue is full")
 const defaultCommandQueueCapacity = 128
 
 type Hub struct {
-	mu       sync.Mutex
-	capacity int
-	nodes    map[string]*nodeCommands
+	mu        sync.Mutex
+	capacity  int
+	nodes     map[string]*nodeCommands
+	peerCount map[netip.Addr]int
 }
 
 type nodeCommands struct {
@@ -38,13 +40,15 @@ type Session struct {
 	wake       chan struct{}
 	replaced   chan struct{}
 	authorized func() bool
+	peerIP     netip.Addr
+	peerSerial string
 }
 
 func NewHub(capacity int) *Hub {
 	if capacity <= 0 {
 		capacity = defaultCommandQueueCapacity
 	}
-	return &Hub{capacity: capacity, nodes: make(map[string]*nodeCommands)}
+	return &Hub{capacity: capacity, nodes: make(map[string]*nodeCommands), peerCount: make(map[netip.Addr]int)}
 }
 
 func (hub *Hub) RestorePersistentCommands(nodes []domain.Node) error {
@@ -106,8 +110,8 @@ func (hub *Hub) RestoreNodeModeCommands(nodes []domain.Node) error {
 }
 
 func (hub *Hub) Enqueue(nodeID string, message *xirangv1.ControlMessage) error {
-	if message.GetSharedMountOperation() != nil {
-		return errors.New("shared mount operations require an active transient queue")
+	if transientCommand(message) {
+		return errors.New("command requires an active transient queue")
 	}
 	if nodeID == "" {
 		return errors.New("node ID is required")
@@ -130,11 +134,11 @@ func (hub *Hub) Enqueue(nodeID string, message *xirangv1.ControlMessage) error {
 	return nil
 }
 
-// EnqueueTransient binds a mount request to the currently authorized session.
+// EnqueueTransient binds a mount request or a terminal grant to the authorized session.
 // It must never wait for a future connection or replay after a disconnect.
 func (hub *Hub) EnqueueTransient(nodeID string, message *xirangv1.ControlMessage) error {
-	if nodeID == "" || message.GetSharedMountOperation() == nil {
-		return errors.New("invalid transient mount command")
+	if nodeID == "" || !transientCommand(message) {
+		return errors.New("invalid transient command")
 	}
 	if err := validateQueuedControlMessage(message); err != nil {
 		return err
@@ -204,8 +208,8 @@ func (hub *Hub) EnqueueBatch(commands map[string][]*xirangv1.ControlMessage) err
 			batchIDs[nodeID] = make(map[string]bool)
 		}
 		for _, message := range messages {
-			if message.GetSharedMountOperation() != nil {
-				return errors.New("shared mount operations cannot be batched")
+			if transientCommand(message) {
+				return errors.New("transient commands cannot be batched")
 			}
 			if err := validateQueuedControlMessage(message); err != nil {
 				return err
@@ -234,6 +238,10 @@ func (hub *Hub) EnqueueBatch(commands map[string][]*xirangv1.ControlMessage) err
 	return nil
 }
 
+func transientCommand(message *xirangv1.ControlMessage) bool {
+	return message.GetSharedMountOperation() != nil || message.GetGrantInteractive() != nil || message.GetNodePower() != nil
+}
+
 func validateQueuedControlMessage(message *xirangv1.ControlMessage) error {
 	if message == nil || message.MessageId == "" || message.SentAt == nil {
 		return errors.New("command message ID and timestamp are required")
@@ -242,7 +250,8 @@ func validateQueuedControlMessage(message *xirangv1.ControlMessage) error {
 		message.GetSetAssignmentStoragePolicy() == nil && message.GetSetNodeMode() == nil && message.GetRotateCertificate() == nil &&
 		message.GetSetTelemetryInterval() == nil && message.GetUpdateNetworkProbeTargets() == nil &&
 		message.GetOpenTerminal() == nil && message.GetTerminalInput() == nil && message.GetResizeTerminal() == nil && message.GetCloseTerminal() == nil &&
-		message.GetRunNativeBuild() == nil && message.GetSetManagementPanel() == nil && message.GetSetBmcIdentify() == nil && message.GetSharedMountOperation() == nil {
+		message.GetRunNativeBuild() == nil && message.GetCancelNativeBuild() == nil && message.GetSetManagementPanel() == nil && message.GetSetBmcIdentify() == nil &&
+		message.GetStartInteractive() == nil && message.GetResizeInteractive() == nil && message.GetStopInteractive() == nil && !transientCommand(message) {
 		return errors.New("control message does not contain a command")
 	}
 	return nil
@@ -262,6 +271,22 @@ func (hub *Hub) NodeActive(nodeID string) bool {
 	hub.mu.Lock()
 	defer hub.mu.Unlock()
 	return hub.nodes[nodeID].active == session
+}
+
+// PeerIPOwner recognizes only a current authenticated TCP connection. An
+// address shared by multiple active sessions (for example a NAT) is ambiguous.
+func (hub *Hub) PeerIPOwner(nodeID, serial string, ip netip.Addr) (matched, conflict bool) {
+	if !ip.IsGlobalUnicast() || ip.IsLoopback() {
+		return false, true
+	}
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	item := hub.nodes[nodeID]
+	if hub.peerCount[ip] == 0 {
+		return false, false
+	}
+	matched = hub.peerCount[ip] == 1 && item != nil && item.active != nil && item.active.peerIP == ip && serial != "" && item.active.peerSerial == serial
+	return matched, !matched
 }
 
 func (hub *Hub) ActiveNodeIDs() []string {
@@ -287,19 +312,37 @@ func (hub *Hub) Attach(nodeID string) *Session {
 }
 
 func (hub *Hub) attachAuthorized(nodeID string, authorized func() bool) *Session {
+	return hub.attachPeer(nodeID, authorized, netip.Addr{}, "")
+}
+
+func (hub *Hub) attachPeer(nodeID string, authorized func() bool, peerIP netip.Addr, serial string) *Session {
 	hub.mu.Lock()
 	defer hub.mu.Unlock()
 	node := hub.nodeLocked(nodeID)
 	if node.active != nil {
+		hub.removePeerLocked(node.active)
 		close(node.active.replaced)
 		hub.requeueInFlightLocked(node)
 	}
-	session := &Session{hub: hub, nodeID: nodeID, wake: make(chan struct{}, 1), replaced: make(chan struct{}), authorized: authorized}
+	session := &Session{hub: hub, nodeID: nodeID, wake: make(chan struct{}, 1), replaced: make(chan struct{}), authorized: authorized, peerIP: peerIP, peerSerial: serial}
 	node.active = session
+	if peerIP.IsValid() {
+		hub.peerCount[peerIP]++
+	}
 	if len(node.queued) > 0 {
 		notify(session)
 	}
 	return session
+}
+
+func (hub *Hub) removePeerLocked(session *Session) {
+	if !session.peerIP.IsValid() {
+		return
+	}
+	hub.peerCount[session.peerIP]--
+	if hub.peerCount[session.peerIP] == 0 {
+		delete(hub.peerCount, session.peerIP)
+	}
 }
 
 func (session *Session) Detach() bool {
@@ -310,6 +353,7 @@ func (session *Session) Detach() bool {
 		return false
 	}
 	session.hub.requeueInFlightLocked(node)
+	session.hub.removePeerLocked(session)
 	node.active = nil
 	return true
 }

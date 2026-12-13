@@ -3,6 +3,7 @@ package telemetry
 import (
 	"context"
 	"errors"
+	"maps"
 	"math"
 	"strings"
 	"time"
@@ -108,6 +109,14 @@ func (service *Service) ReportObservation(ctx context.Context, nodeID, messageID
 		(report.CpuTemperatureAvailable && report.CpuTemperatureC == 0) {
 		return ErrInvalidReport
 	}
+	if len(report.CpuSensorTemperatures) > 512 {
+		return ErrInvalidReport
+	}
+	for sensor, celsius := range report.CpuSensorTemperatures {
+		if !validIdentifier(sensor, 128) || strings.ContainsAny(sensor, "\r\n") || celsius <= 0 || !validMetric(celsius, 0, 250) {
+			return ErrInvalidReport
+		}
+	}
 	for name, quantity := range report.UsedDevices {
 		if !validIdentifier(name, 128) || quantity < 0 {
 			return ErrInvalidReport
@@ -143,18 +152,21 @@ func (service *Service) ReportObservation(ctx context.Context, nodeID, messageID
 			TemperatureAvailable: metric.TemperatureAvailable,
 		})
 	}
-	return service.repository.AppendObservation(ctx, domain.NodeResourceObservation{
+	observation := domain.NodeResourceObservation{
 		MessageID: messageID, NodeID: nodeID, UsedMilliCPU: report.UsedMilliCpu,
 		UsedMemoryBytes: report.UsedMemoryBytes, ReceivedBytes: report.ReceivedBytes,
 		TransmittedBytes: report.TransmittedBytes, UsedDevices: cloneIntMap(report.UsedDevices),
 		InterfaceCounters: interfaceCounters,
 		CPUTemperatureC:   report.CpuTemperatureC, CPUTemperatureAvailable: report.CpuTemperatureAvailable,
-		CPUTemperatureSource: report.CpuTemperatureSource, CPUTemperatureConfidence: report.CpuTemperatureConfidence,
+		CPUSensorTemperatures: maps.Clone(report.CpuSensorTemperatures),
+		CPUTemperatureSource:  report.CpuTemperatureSource, CPUTemperatureConfidence: report.CpuTemperatureConfidence,
 		GPUTemperatureC: report.GpuTemperatureC,
 		GPUUtilization:  report.GpuUtilizationPercent, GPUUtilizationAvailable: report.GpuUtilizationAvailable,
 		GPUTemperatureAvailable: report.GpuTemperatureAvailable, Accelerators: accelerators,
 		ObservedAt: observedAt.UTC(), ReceivedAt: service.now().UTC(),
-	})
+	}
+	observation.SeparateCPUControl()
+	return service.repository.AppendObservation(ctx, observation)
 }
 
 func validMetric(value, minimum, maximum float64) bool {

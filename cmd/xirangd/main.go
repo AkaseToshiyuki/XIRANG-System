@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -21,6 +22,7 @@ import (
 
 	xirangv1 "github.com/xirang-grid/xirang/gen/xirang/v1"
 	"github.com/xirang-grid/xirang/internal/accounting"
+	"github.com/xirang-grid/xirang/internal/agent"
 	"github.com/xirang-grid/xirang/internal/alerting"
 	"github.com/xirang-grid/xirang/internal/alertpolicy"
 	"github.com/xirang-grid/xirang/internal/backup"
@@ -28,19 +30,24 @@ import (
 	buildmanager "github.com/xirang-grid/xirang/internal/build"
 	"github.com/xirang-grid/xirang/internal/clusterops"
 	"github.com/xirang-grid/xirang/internal/controlstream"
+	"github.com/xirang-grid/xirang/internal/cpuplacement"
 	"github.com/xirang-grid/xirang/internal/discovery"
 	"github.com/xirang-grid/xirang/internal/domain"
 	"github.com/xirang-grid/xirang/internal/enrollment"
 	"github.com/xirang-grid/xirang/internal/flow"
 	"github.com/xirang-grid/xirang/internal/hosthealth"
 	"github.com/xirang-grid/xirang/internal/identity"
+	"github.com/xirang-grid/xirang/internal/interactive"
 	"github.com/xirang-grid/xirang/internal/jobtemplate"
+	"github.com/xirang-grid/xirang/internal/mailnotify"
 	"github.com/xirang-grid/xirang/internal/mountcontrol"
 	"github.com/xirang-grid/xirang/internal/networkhealth"
+	"github.com/xirang-grid/xirang/internal/nodepower"
 	"github.com/xirang-grid/xirang/internal/notification"
 	"github.com/xirang-grid/xirang/internal/pki"
 	"github.com/xirang-grid/xirang/internal/scheduler"
 	"github.com/xirang-grid/xirang/internal/server"
+	"github.com/xirang-grid/xirang/internal/statearchive"
 	alertbolt "github.com/xirang-grid/xirang/internal/store/alertbolt"
 	boltstore "github.com/xirang-grid/xirang/internal/store/bolt"
 	externalstore "github.com/xirang-grid/xirang/internal/store/external"
@@ -50,6 +57,7 @@ import (
 	"github.com/xirang-grid/xirang/internal/telemetry"
 	"github.com/xirang-grid/xirang/internal/terminal"
 	"github.com/xirang-grid/xirang/internal/topology"
+	"github.com/xirang-grid/xirang/internal/webupdate"
 	"github.com/xirang-grid/xirang/pkg/version"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
@@ -110,9 +118,11 @@ func runController() bool {
 	certificateRotateBefore := flag.Duration("node-certificate-rotate-before", 7*24*time.Hour, "automatically rotate node certificates this long before expiry")
 	dataDirectory := flag.String("data-dir", ".data/xirang", "control-plane state directory")
 	webRoot := flag.String("web-root", "/usr/local/share/xirang/web", "compiled Web console directory (empty disables Web serving)")
-	defaultSharedSpace := flag.Bool("default-shared-space", true, "automatically create and protect the built-in XirangShare space")
+	webUpdateSource := flag.String("web-console-update-source", "", "absolute directory with signed Web console candidate.zip (single controller only)")
+	defaultSharedPath := flag.String("default-shared-space-path", "/srv/xirang/XirangShare", "absolute controller directory for the initial shared space")
+	defaultSharedSpace := flag.Bool("default-shared-space", true, "automatically create the built-in XirangShare space")
 	jobArtifactRoot := flag.String("job-artifact-root", "/srv/xirang/XirangShare/.xirang/artifacts", "versioned system Job artifact directory on shared storage")
-	terminalSSHKey := flag.String("terminal-ssh-key", "", "SSH key for administrator terminals and shared mounts (defaults inside data-dir)")
+	terminalSSHKey := flag.String("terminal-ssh-key", "", "SSH key for shared-file operations (defaults inside data-dir)")
 	terminalKnownHosts := flag.String("terminal-known-hosts", "", "SSH known-hosts file (defaults inside data-dir)")
 	controllerRole := flag.String("controller-role", "", "preferred controller role: primary or backup; requires PostgreSQL")
 	controllerNodeID := flag.String("controller-node-id", "", "enrolled node ID assigned to this controller")
@@ -200,6 +210,13 @@ func runController() bool {
 	defer stopLifecycle()
 
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	started := time.Now()
+	phaseStarted := started
+	phaseDone := func(phase string) {
+		now := time.Now()
+		logger.Info("controller startup phase completed", "phase", phase, "duration", now.Sub(phaseStarted).String(), "elapsed", now.Sub(started).String())
+		phaseStarted = now
+	}
 	resolvedData, resolvedBackups, err := resolveStateDirectories(*dataDirectory, *backupDirectory)
 	if err != nil {
 		logger.Error("resolve state directories", "error", err)
@@ -243,6 +260,7 @@ func runController() bool {
 	_, _ = trust.Write([]byte("\x00" + adminToken))
 	trustDigest := hex.EncodeToString(trust.Sum(nil))
 
+	phaseDone("identity")
 	var state controlStore
 	if *externalStateDSN != "" {
 		state, err = externalstore.Open(lifecycle, externalstore.Config{
@@ -270,6 +288,7 @@ func runController() bool {
 		}
 		os.Exit(1)
 	}
+	phaseDone("control database")
 	defer state.Close()
 	telemetryStore, err := telemetrybolt.Open(filepath.Join(*dataDirectory, "telemetry", "telemetry.db"), *telemetrySamplesPerNode)
 	if err != nil {
@@ -297,6 +316,7 @@ func runController() bool {
 		logger.Error("open alert state", "error", err)
 		os.Exit(1)
 	}
+	phaseDone("observation databases")
 	defer alertStore.Close()
 	backupService, err := backup.New(*backupDirectory, map[string]backup.SnapshotSource{
 		"xirang.db": state, "telemetry.db": telemetryStore, "topology.db": topologyStore,
@@ -346,9 +366,21 @@ func runController() bool {
 		Mounts: mountBroker, Files: clusterops.SSHRunner{KeyPath: *terminalSSHKey, KnownHostsPath: *terminalKnownHosts, Paths: networkPaths},
 	})
 	if *defaultSharedSpace {
-		sharedSpaceService.EnableDefault("/srv/xirang/XirangShare", "/srv/xirang/XirangShare")
+		if err := sharedSpaceService.EnableDefault(*defaultSharedPath, *defaultSharedPath); err != nil {
+			logger.Error("invalid default shared-space path", "error", err)
+			os.Exit(1)
+		}
 	}
 	sharedSpaceService.EnableNetworkPaths(networkPaths)
+	sharedSpaceService.EnableLocalBuildMounts(agent.VerifiedLocalBuildMount)
+	hostPins := terminal.SSHConnector{KnownHostsPath: *terminalKnownHosts}
+	sharedSpaceService.EnableOwnerExportVerification(func(ctx context.Context, node domain.Node, addr netip.Addr) (bool, bool) {
+		matched, conflict := commandHub.PeerIPOwner(node.ID, node.CertificateSerial, addr)
+		if matched || conflict || node.Status == domain.NodeStatusOffline || node.Status == domain.NodeStatusUnreachable {
+			return matched, conflict
+		}
+		return hostPins.VerifyHostAddress(ctx, node, addr)
+	})
 	joinTokens, joinTokenCreated, err := enrollment.OpenJoinTokenManager(
 		context.Background(), filepath.Join(*dataDirectory, "join.token"), enrollmentService,
 	)
@@ -379,6 +411,18 @@ func runController() bool {
 		os.Exit(2)
 	}
 	accessService := identity.NewAccessService(state, oidcVerifier, groupRoles)
+	var setupToken string
+	if required, err := accessService.SetupRequired(context.Background()); err != nil {
+		logger.Error("read initial account state", "error", err)
+		os.Exit(1)
+	} else if required {
+		setupToken, err = identity.NewSetupToken(*dataDirectory)
+		if err != nil {
+			logger.Error("prepare installation credential", "error", err)
+			os.Exit(1)
+		}
+		logger.Info("first administrator setup available", "credentialFile", filepath.Join(*dataDirectory, "setup.token"))
+	}
 	sharedSpaceService.EnableStorageQuotas(func(ctx context.Context, principal domain.Principal) (int64, error) {
 		policy, err := accessService.ResolveUserGroupPolicy(ctx, principal.GroupIDs)
 		return policy.StorageQuotaBytes, err
@@ -414,6 +458,10 @@ func runController() bool {
 			logger.Error("initialize isolated native build worker", "error", runnerErr)
 			os.Exit(1)
 		}
+		if err := cpuplacement.RegisterBuildRoot(*buildCgroupRoot); err != nil {
+			logger.Error("register local build CPU pool", "error", err)
+			os.Exit(1)
+		}
 		registries = append(registries, buildmanager.StaticRegistry{Runners: []buildmanager.Runner{runner}})
 	}
 	if len(registries) > 0 {
@@ -423,8 +471,7 @@ func runController() bool {
 			SigningKeyPath: filepath.Join(*dataDirectory, "builds", "signing.key"), Registry: registries,
 			SharedWorkspace:      *remoteBuildEnabled,
 			SharedWorkspaceOwner: "xirang-task",
-			ResolveSharedPath:    sharedSpaceService.ResolveSharedPath,
-			AuthorizeSharedPath:  sharedSpaceService.AuthorizeSharedPath,
+			SharedFiles:          sharedSpaceService,
 		})
 		if serviceErr != nil {
 			logger.Error("initialize native build manager", "error", serviceErr)
@@ -442,11 +489,12 @@ func runController() bool {
 		}
 	})
 	terminalBroker := terminal.NewBroker(commandHub)
-	terminalService, err := terminal.New(enrollmentService, terminalBroker, state)
+	terminalService, err := terminal.New(enrollmentService, &terminal.SSHConnector{KnownHostsPath: *terminalKnownHosts, Paths: networkPaths}, state)
 	if err != nil {
-		logger.Error("initialize administrator Agent PTY", "error", err)
+		logger.Error("initialize SSH terminal", "error", err)
 		os.Exit(1)
 	}
+	phaseDone("services")
 	persistedNodes, err := enrollmentService.ListNodes(context.Background())
 	if err != nil {
 		logger.Error("restore pending node mode commands", "error", err)
@@ -457,12 +505,15 @@ func runController() bool {
 		os.Exit(1)
 	}
 	jobCoordinator := scheduler.New(state, state, commandHub)
+	interactiveController := interactive.NewController(state, commandHub)
+	terminalService.SetInteractive(interactiveController, accessService)
 	jobCoordinator.SetAlertSink(alertService)
 	accountingService := accounting.New(state)
+	mailService := mailnotify.New(state, alertService, accountingService)
 	jobTemplateService := jobtemplate.New(state)
 	if err := jobtemplate.EnsureBuiltins(
 		context.Background(), jobTemplateService,
-		filepath.Join(*dataDirectory, "builtin-job-templates-v1"), *jobArtifactRoot,
+		filepath.Join(*dataDirectory, "builtin-job-templates-v1"), *jobArtifactRoot, filepath.Join(*dataDirectory, "builds", "signing.key"),
 	); err != nil {
 		logger.Error("install built-in Job templates", "error", err)
 	}
@@ -471,6 +522,9 @@ func runController() bool {
 		logger.Error("restore pending job assignments", "error", err)
 		os.Exit(1)
 	}
+	phaseDone("command and job recovery")
+	maintenanceService := server.NewMaintenance(state, enrollmentService, commandHub, jobCoordinator, interactiveController.Stop, buildService)
+	powerService := nodepower.New(state, enrollmentService, commandHub, localHostname)
 	hostHealthService := hosthealth.New(state)
 	agentControl := controlstream.New(enrollmentService, *agentHeartbeatInterval, commandHub)
 	if err := agentControl.ConfigureTelemetryInterval(filepath.Join(*dataDirectory, "telemetry-interval")); err != nil {
@@ -478,22 +532,47 @@ func runController() bool {
 		os.Exit(1)
 	}
 	agentControl.SetTelemetryReporter(telemetryService)
+	mailService.SetTemperatureSource(telemetryService, agentControl.TelemetryInterval)
+	agentControl.SetPowerConfirmer(powerService)
 	agentControl.SetHostHealthReporter(hostHealthService)
 	agentControl.SetTopologyReporter(topologyService)
 	agentControl.SetNetworkProbeTargetProvider(topology.NewProbeTargetProvider(enrollmentService, telemetryService))
 	agentControl.SetFlowReporter(flowService)
 	agentControl.SetAssignmentReporter(jobCoordinator)
 	agentControl.SetTerminalReporter(terminalBroker)
+	agentControl.SetInteractiveReporter(interactiveController)
 	agentControl.SetMountReporter(mountBroker)
 	if *remoteBuildEnabled {
 		agentControl.SetNativeBuildReporter(remoteBuildPool)
 	}
+	var archiveRepo statearchive.Repository
+	if local, ok := state.(*boltstore.Store); ok {
+		archiveRepo = local
+	}
+	archiveService := statearchive.New(archiveRepo, networkPaths.LocalNodeID)
+	var webUpdates *webupdate.Service
+	if *webUpdateSource != "" {
+		if *externalStateDSN != "" || *standby {
+			logger.Warn("Web console updates require a standalone controller")
+		} else {
+			webUpdates, err = webupdate.Open(*webUpdateSource, filepath.Join(*dataDirectory, "web-console"), *webRoot, version.Version, version.Commit, logger)
+			if err != nil {
+				logger.Error("Web console updates unavailable", "error", err)
+			}
+		}
+	}
 	application := server.New(server.Config{
-		Address: *address, Logger: logger, AdminToken: adminToken,
+		StateArchive:    archiveService,
+		LogRetention:    state,
+		Mail:            mailService,
+		ComputeAccounts: state,
+		Address:         *address, Logger: logger, AdminToken: adminToken,
 		Branding:    branding.New(state),
 		AlertPolicy: alertPolicyService,
 		Enrollment:  enrollmentService, JoinTokens: joinTokens, TLSConfig: tlsConfig, Commands: commandHub, NodeEvents: nodeEvents,
 		Telemetry:          telemetryService,
+		Maintenance:        maintenanceService,
+		NodePower:          powerService,
 		HostHealth:         hostHealthService,
 		Topology:           topologyService,
 		NetworkPaths:       networkPaths,
@@ -503,17 +582,20 @@ func runController() bool {
 		Jobs:               jobCoordinator,
 		JobTemplates:       jobTemplateService,
 		Queues:             jobCoordinator,
-		Accounting:         accountingService,
+		Accounting:         accountingService.WithPersonalSharedUsage(sharedSpaceService.PersonalUsage),
 		Discovery:          discoveryService,
 		Builds:             buildService,
 		Access:             accessService,
+		SetupToken:         setupToken,
 		Backups:            backupService,
 		SharedSpaces:       sharedSpaceService,
 		Terminal:           terminalService,
+		Interactive:        interactiveController,
 		TelemetryIntervals: agentControl,
 		ExternalState:      *externalStateDSN != "",
 		ArtifactRoot:       *buildArtifactRoot,
 		WebRoot:            *webRoot,
+		WebUpdates:         webUpdates,
 	})
 	var leadershipChanges <-chan error
 	if external, ok := state.(*externalstore.Store); ok {
@@ -554,6 +636,7 @@ func runController() bool {
 	)...)
 	xirangv1.RegisterAgentControlServer(agentServer, agentControl)
 
+	phaseDone("listener setup")
 	httpErrors := make(chan error, 1)
 	agentErrors := make(chan error, 1)
 	go func() {
@@ -567,17 +650,38 @@ func runController() bool {
 	var background sync.WaitGroup
 	start := func(work func()) { background.Add(1); go func() { defer background.Done(); work() }() }
 	start(func() {
+		archiveService.Run(reconcileContext, func(err error) { logger.Warn("archive controller history", "error", err) })
+	})
+	start(func() {
+		maintenanceService.Run(reconcileContext, func(err error) { logger.Warn("reconcile cluster maintenance", "error", err) })
+	})
+	start(func() {
 		reconcileNodes(reconcileContext, enrollmentService, commandHub, *reconcileInterval, *unreachableAfter, *offlineAfter, *certificateRotateBefore, logger)
+	})
+	start(func() {
+		sharedSpaceService.RunPersonalUsage(reconcileContext, func(err error) { logger.Warn("measure personal shared storage", "error", err) })
+	})
+	start(func() {
+		sharedSpaceService.RunOwnerDirectoryUsage(reconcileContext, func(err error) { logger.Warn("measure owner-managed shared storage", "error", err) })
+	})
+	start(func() {
+		sharedSpaceService.RunCapacityRefresh(reconcileContext, func(err error) { logger.Warn("read shared storage for capacity refresh", "error", err) })
 	})
 	start(func() { reconcileSharedSpaces(reconcileContext, sharedSpaceService, sharedSpaceReconcile, logger) })
 	start(func() {
 		alerting.RunEvaluator(reconcileContext, topologyService, telemetryService, alertService, *alertEvaluationInterval, func(err error) { logger.Error("evaluate interface alerts", "error", err) })
 	})
 	start(func() {
+		mailService.Run(reconcileContext, func(err error) { logger.Error("process email notifications", "error", err) })
+	})
+	start(func() {
 		notificationService.Run(reconcileContext, func(err error) { logger.Error("deliver alert webhook", "error", err) })
 	})
 	start(func() {
 		jobCoordinator.Run(reconcileContext, func(err error) { logger.Error("schedule jobs", "error", err) })
+	})
+	start(func() {
+		interactiveController.Run(reconcileContext, func(err error) { logger.Error("reconcile interactive allocations", "error", err) })
 	})
 
 	logger.Info("starting XIRANG control plane", "apiAddress", *address, "agentAddress", *agentAddress,
@@ -733,6 +837,10 @@ func gracefulStopGRPC(ctx context.Context, server *grpc.Server) {
 }
 
 type controlStore interface {
+	server.MaintenanceStore
+	server.LogRetentionStore
+	mailnotify.Repository
+	nodepower.Repository
 	hosthealth.Repository
 	branding.Repository
 	alertpolicy.Repository
@@ -744,6 +852,8 @@ type controlStore interface {
 	jobtemplate.Repository
 	clusterops.Repository
 	accounting.Repository
+	interactive.Repository
+	server.ComputeAccountStore
 	backup.SnapshotSource
 }
 

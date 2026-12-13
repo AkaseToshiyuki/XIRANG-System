@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/xirang-grid/xirang/internal/mpiadapter"
 	"io"
 	"net"
 	"net/http"
@@ -26,6 +27,7 @@ import (
 	"time"
 
 	xirangv1 "github.com/xirang-grid/xirang/gen/xirang/v1"
+	"github.com/xirang-grid/xirang/internal/domain"
 	"github.com/xirang-grid/xirang/internal/runtimecompat"
 	"github.com/xirang-grid/xirang/internal/runtimeguard"
 	"golang.org/x/sys/unix"
@@ -41,6 +43,7 @@ const (
 	maxAssignmentLogBytes   = 64 << 10
 	assignmentLogInterval   = 500 * time.Millisecond
 	assignmentUsageInterval = 2 * time.Second
+	workspaceMeterInterval  = 30 * time.Second
 	maxAssignmentLogUpdates = 256
 )
 
@@ -546,7 +549,7 @@ func (executor *NativeExecutor) execute(parent context.Context, command *xirangv
 	}
 	var group *assignmentCgroup
 	if executor.cgroups != nil {
-		group, err = executor.cgroups.Prepare(command.AssignmentId, command.Attempt, command.Resources)
+		group, err = executor.cgroups.prepare(parent, command.AssignmentId, command.Attempt, command.Resources)
 		if err != nil {
 			_ = executor.transition(key, xirangv1.AssignmentState_ASSIGNMENT_STATE_FAILED, 0, err.Error())
 			return
@@ -562,6 +565,12 @@ func (executor *NativeExecutor) execute(parent context.Context, command *xirangv
 		}
 	}
 	if command.StartBarrier {
+		if command.Launcher != "native" {
+			if err := probeAssignmentMPI(parent, command, running.credential, workspace); err != nil {
+				_ = executor.transition(key, xirangv1.AssignmentState_ASSIGNMENT_STATE_FAILED, 0, err.Error())
+				return
+			}
+		}
 		if err := executor.transition(key, xirangv1.AssignmentState_ASSIGNMENT_STATE_READY, 0, "waiting for gang release"); err != nil {
 			return
 		}
@@ -575,7 +584,7 @@ func (executor *NativeExecutor) execute(parent context.Context, command *xirangv
 		return
 	case <-running.release:
 	}
-	if command.RankCount > 1 {
+	if command.RankCount > 1 && !managedMPI(command.Launcher) {
 		executor.executeLocalRanks(parent, command, running, workspace, workingDirectory, executable, group)
 		return
 	}
@@ -592,9 +601,16 @@ func (executor *NativeExecutor) execute(parent context.Context, command *xirangv
 	process.Dir = workingDirectory
 	environment := command.Environment
 	if group != nil && len(group.selectedDevices) > 0 {
-		environment = environmentWithDevices(environment, group.selectedDevices)
+		environment = environmentWithDevices(environment, group.selectedDevices, group.deviceUUIDs)
 	}
-	process.Env = assignmentEnvironment(parallelEnvironment(environment, command, workspace, 0))
+	launchEnv := parallelEnvironment(environment, command, workspace, 0)
+	if managedMPI(command.Launcher) {
+		launchEnv[mpiadapter.KeyEnv] = hex.EncodeToString(command.MpiBootstrapKey)
+		// An MPI daemon can leave descendant output pipes open on a hard kill.
+		// Bound Wait so the group cleanup can force-reap any survivors.
+		process.WaitDelay = 2 * time.Second
+	}
+	process.Env = assignmentEnvironment(launchEnv)
 	stdoutLog, stderrLog := &tailBuffer{}, &tailBuffer{}
 	process.Stdout, process.Stderr = stdoutLog, stderrLog
 	if err := process.Start(); err != nil {
@@ -711,7 +727,9 @@ func (executor *NativeExecutor) executeLocalRanks(
 				_ = process.release.Close()
 			}
 		}
-		_ = executor.transitionWithLogs(key, xirangv1.AssignmentState_ASSIGNMENT_STATE_FAILED, -1, reason, stdoutLog, stderrLog)
+		if executor.ensureCgroupEmpty(key, group) {
+			_ = executor.transitionWithLogs(key, xirangv1.AssignmentState_ASSIGNMENT_STATE_FAILED, -1, reason, stdoutLog, stderrLog)
+		}
 	}
 	for localRank := uint32(0); localRank < command.RankCount; localRank++ {
 		rankExecutable, rankArguments, err := mpiAdapterInvocation(command, workspace, executable, command.Arguments, localRank)
@@ -727,7 +745,7 @@ func (executor *NativeExecutor) executeLocalRanks(
 		process.Dir = workingDirectory
 		environment := command.Environment
 		if group != nil && len(group.selectedDevices) > 0 {
-			environment = environmentWithDevices(environment, group.selectedDevices)
+			environment = environmentWithDevices(environment, group.selectedDevices, group.deviceUUIDs)
 		}
 		process.Env = assignmentEnvironment(parallelEnvironment(environment, command, workspace, localRank))
 		process.Stdout, process.Stderr = stdoutLog, stderrLog
@@ -824,7 +842,9 @@ func (executor *NativeExecutor) executeLocalRanks(
 				<-results
 				remaining--
 			}
-			_ = executor.ensureCgroupEmpty(key, group)
+			if !executor.ensureCgroupEmpty(key, group) {
+				return
+			}
 			_ = executor.transitionWithLogs(key, xirangv1.AssignmentState_ASSIGNMENT_STATE_CANCELED, 0, "gang member canceled", stdoutLog, stderrLog)
 			return
 		case <-timeout:
@@ -834,7 +854,9 @@ func (executor *NativeExecutor) executeLocalRanks(
 				<-results
 				remaining--
 			}
-			_ = executor.ensureCgroupEmpty(key, group)
+			if !executor.ensureCgroupEmpty(key, group) {
+				return
+			}
 			_ = executor.transitionWithLogs(key, xirangv1.AssignmentState_ASSIGNMENT_STATE_FAILED, -1, "gang member timed out", stdoutLog, stderrLog)
 			return
 		case <-parent.Done():
@@ -844,7 +866,9 @@ func (executor *NativeExecutor) executeLocalRanks(
 				<-results
 				remaining--
 			}
-			_ = executor.ensureCgroupEmpty(key, group)
+			if !executor.ensureCgroupEmpty(key, group) {
+				return
+			}
 			_ = executor.transitionWithLogs(key, xirangv1.AssignmentState_ASSIGNMENT_STATE_CANCELED, 0, parent.Err().Error(), stdoutLog, stderrLog)
 			return
 		}
@@ -879,8 +903,9 @@ func (executor *NativeExecutor) monitorAssignmentUsage(
 	previous := time.Now()
 	var memoryByteSeconds, gpuDeviceSeconds, wallTimeMillis uint64
 	var suspended bool
+	var meter workspaceMeter
 	gpuDevices := requestedGPUDevices(command.Resources)
-	sample := func(now time.Time) {
+	sample := func(now time.Time, final bool) {
 		elapsed := now.Sub(previous)
 		if elapsed < 0 {
 			elapsed = 0
@@ -893,17 +918,19 @@ func (executor *NativeExecutor) monitorAssignmentUsage(
 			wallTimeMillis = saturatingUsageAdd(wallTimeMillis, uint64(elapsed/time.Millisecond))
 		}
 		cpuUsage, _ := group.CPUUsageMicros()
-		workspaceBytes, _ := assignmentWorkspaceSize(workspace)
 		available, total := assignmentFilesystemCapacity(workspace)
 		running.mu.RLock()
 		policy := running.policy
 		running.mu.RUnlock()
+		workspaceBytes, scanErr := meter.measure(workspace, now, final || policy.quotaBytes > 0)
 		minFree := policy.minFreeBytes
 		if minFree == 0 {
 			minFree = defaultStorageReserve(total)
 		}
 		reason := ""
-		if policy.quotaBytes > 0 && workspaceBytes > policy.quotaBytes {
+		if policy.quotaBytes > 0 && scanErr != nil {
+			reason = "suspended: workspace quota measurement unavailable"
+		} else if policy.quotaBytes > 0 && workspaceBytes > policy.quotaBytes {
 			reason = fmt.Sprintf("suspended: user group storage quota exceeded (used %d bytes, quota %d bytes)", workspaceBytes, policy.quotaBytes)
 		} else if minFree > 0 && available < minFree {
 			reason = fmt.Sprintf("suspended: node filesystem available space is below the safety reserve (available %d bytes, reserve %d bytes)", available, minFree)
@@ -933,13 +960,13 @@ func (executor *NativeExecutor) monitorAssignmentUsage(
 	for {
 		select {
 		case <-stop:
-			sample(time.Now())
+			sample(time.Now(), true)
 			if suspended {
 				_ = signalProcessGroups(processIDs, syscall.SIGCONT)
 			}
 			return
 		case now := <-ticker.C:
-			sample(now)
+			sample(now, false)
 		}
 	}
 }
@@ -968,6 +995,24 @@ func requestedGPUDevices(resources *xirangv1.ResourceRequest) uint64 {
 		}
 	}
 	return count
+}
+
+// Normal CPU/memory receipts reuse the last complete tree measurement. Hard
+// quotas and the final receipt always inspect the current filesystem.
+type workspaceMeter struct {
+	at    time.Time
+	bytes uint64
+}
+
+func (m *workspaceMeter) measure(root string, now time.Time, force bool) (uint64, error) {
+	if !force && !m.at.IsZero() && now.Sub(m.at) < workspaceMeterInterval {
+		return m.bytes, nil
+	}
+	size, err := assignmentWorkspaceSize(root)
+	if err == nil {
+		m.at, m.bytes = now, size
+	}
+	return m.bytes, err
 }
 
 func assignmentWorkspaceSize(root string) (uint64, error) {
@@ -1062,6 +1107,16 @@ func (executor *NativeExecutor) ensureCgroupEmpty(key string, group *assignmentC
 		return true
 	}
 	if err := group.KillAll(); err != nil {
+		_ = executor.transition(key, xirangv1.AssignmentState_ASSIGNMENT_STATE_RUNNING, 0, "cgroup cleanup failed; reservation retained: "+err.Error())
+		return false
+	}
+	// Return the local lease before advertising terminal state. The scheduler
+	// may issue another GPU assignment as soon as it receives that update.
+	if err := group.Cleanup(); err != nil {
+		if group.removed {
+			fmt.Fprintf(os.Stderr, "close assignment device handle %s: %v\n", key, err)
+			return true
+		}
 		_ = executor.transition(key, xirangv1.AssignmentState_ASSIGNMENT_STATE_RUNNING, 0, "cgroup cleanup failed; reservation retained: "+err.Error())
 		return false
 	}
@@ -1334,17 +1389,20 @@ func validateRunAssignment(command *xirangv1.RunAssignment) error {
 		if strings.TrimSpace(command.AllocationId) == "" || len(command.AllocationId) > 256 ||
 			command.RankCount == 0 || command.RankCount > 256 || command.WorldSize == 0 || command.WorldSize > 4096 ||
 			uint64(command.RankStart)+uint64(command.RankCount) > uint64(command.WorldSize) ||
-			len(command.Hosts) < 2 || len(command.Hosts) > 128 || int(command.NodeRank) >= len(command.Hosts) ||
+			len(command.Hosts) < 1 || len(command.Hosts) > 128 || int(command.NodeRank) >= len(command.Hosts) ||
 			!validParallelLauncher(command.Launcher) {
 			return errors.New("gang assignment contains invalid allocation or rank metadata")
 		}
 		var slots uint64
 		seen := make(map[string]bool, len(command.Hosts))
-		for _, host := range command.Hosts {
+		for index, host := range command.Hosts {
 			if host == nil || host.NodeId == "" || len(host.NodeId) > 256 || seen[host.NodeId] || host.Slots == 0 || host.Slots > 256 ||
 				!boundedSingleLine(host.Hostname, 255, false) || !boundedSingleLine(host.Address, 255, false) ||
 				!boundedSingleLine(host.NetworkInterface, 64, true) {
 				return errors.New("gang assignment contains an invalid host")
+			}
+			if uint32(index) == command.NodeRank && (slots != uint64(command.RankStart) || host.Slots != command.RankCount) {
+				return errors.New("gang assignment rank range differs from host slots")
 			}
 			seen[host.NodeId] = true
 			slots += uint64(host.Slots)
@@ -1364,7 +1422,7 @@ func validateRunAssignment(command *xirangv1.RunAssignment) error {
 		}
 	}
 	for name, value := range command.Environment {
-		if name == "" || strings.ContainsAny(name, "=\x00") || strings.ContainsRune(value, '\x00') {
+		if strings.HasPrefix(name, "XIRANG_MPI_") || name == "" || strings.ContainsAny(name, "=\x00") || strings.ContainsRune(value, '\x00') {
 			return fmt.Errorf("invalid environment variable %q", name)
 		}
 	}
@@ -1433,23 +1491,52 @@ func (executor *NativeExecutor) DeviceResources() []string {
 	return append([]string(nil), executor.deviceResources...)
 }
 
-func environmentWithDevices(base map[string]string, devices map[string][]string) map[string]string {
+func environmentWithDevices(base map[string]string, devices map[string][]string, uuids map[string]string) map[string]string {
 	cloned := make(map[string]string, len(base)+2)
 	for key, value := range base {
 		cloned[key] = value
 	}
 	encoded, _ := json.Marshal(devices)
 	cloned["XIRANG_ASSIGNED_DEVICES"] = string(encoded)
-	if _, exists := cloned["CUDA_VISIBLE_DEVICES"]; !exists {
-		var minors []string
-		for _, path := range devices["nvidia.com/gpu"] {
-			name := filepath.Base(path)
-			if strings.HasPrefix(name, "nvidia") {
-				minors = append(minors, strings.TrimPrefix(name, "nvidia"))
+	if paths := devices[domain.NVIDIAResource]; len(paths) > 0 {
+		var selected []string
+		identities := map[string]string{}
+		for _, path := range paths {
+			minor := strings.TrimPrefix(filepath.Base(path), "nvidia")
+			id := uuids[path]
+			if id == "" {
+				id = minor
+			}
+			selected = append(selected, id)
+			identities[id], identities[minor] = id, id
+		}
+		mask, explicit := base["CUDA_VISIBLE_DEVICES"]
+		if explicit && (mask == "" || mask == "-1") {
+			return cloned
+		}
+		if explicit {
+			// Preserve explicit subsets/reordering inside the granted allocation.
+			// A stale host mask must never redirect a job to a different GPU.
+			var subset []string
+			for _, value := range strings.Split(mask, ",") {
+				if id, ok := identities[strings.TrimSpace(value)]; ok {
+					subset = append(subset, id)
+				}
+			}
+			if len(subset) > 0 {
+				selected = subset
 			}
 		}
-		if len(minors) > 0 {
-			cloned["CUDA_VISIBLE_DEVICES"] = strings.Join(minors, ",")
+		cloned["CUDA_VISIBLE_DEVICES"] = strings.Join(selected, ",")
+	}
+	if paths := devices[domain.AMDResource]; len(paths) > 0 {
+		// ROCr indexes the render devices permitted by this cgroup.
+		if _, set := base["ROCR_VISIBLE_DEVICES"]; !set {
+			ids := make([]string, len(paths))
+			for i := range paths {
+				ids[i] = strconv.Itoa(i)
+			}
+			cloned["ROCR_VISIBLE_DEVICES"] = strings.Join(ids, ",")
 		}
 	}
 	return cloned
@@ -1544,6 +1631,15 @@ func RunExecutorLauncher(arguments []string) error {
 		return fmt.Errorf("protect task privileges and quota metadata: %w", err)
 	}
 	syscall.Umask(0o077)
+	if os.Getenv("XIRANG_MPI_BIND_RANK") == "1" {
+		runtime.LockOSThread()
+		rank, _ := strconv.Atoi(os.Getenv("XIRANG_LOCAL_RANK"))
+		size, _ := strconv.Atoi(os.Getenv("XIRANG_LOCAL_SIZE"))
+		if err := mpiadapter.BindRank(rank, size); err != nil {
+			return err
+		}
+		os.Unsetenv("XIRANG_MPI_BIND_RANK")
+	}
 	return syscall.Exec(arguments[0], append([]string{arguments[0]}, arguments[1:]...), os.Environ())
 }
 
@@ -1722,6 +1818,16 @@ func parallelEnvironment(base map[string]string, command *xirangv1.RunAssignment
 		"XIRANG_NETWORK_INTERFACE": command.NetworkInterface,
 		"XIRANG_PRIMARY_ADDRESS":   command.PrimaryAddress,
 	}
+	if command.RankCount > 1 && !managedMPI(command.Launcher) {
+		values["XIRANG_MPI_BIND_RANK"] = "1"
+	}
+	if command.Launcher != "native" {
+		key := "XIRANG_MPI_" + strings.ToUpper(command.Launcher) + "_BACKEND"
+		delete(result, key)
+		if v := os.Getenv(key); v != "" {
+			values[key] = v
+		}
+	}
 	if command.Launcher == "openmpi" {
 		values["OMPI_COMM_WORLD_SIZE"] = values["XIRANG_WORLD_SIZE"]
 		values["OMPI_COMM_WORLD_RANK"] = values["XIRANG_RANK"]
@@ -1793,6 +1899,37 @@ func writeAllocationManifest(workspace string, command *xirangv1.RunAssignment) 
 		return fmt.Errorf("encode allocation manifest: %w", err)
 	}
 	return atomicWrite(filepath.Join(workspace, ".xirang", "allocation.json"), encoded, 0o600)
+}
+
+// Verify the configured process manager before READY, under the actual
+// assignment credential, without exposing user LD_* variables to the probe.
+func probeAssignmentMPI(ctx context.Context, c *xirangv1.RunAssignment, cred *syscall.Credential, workspace string) error {
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	probe := exec.CommandContext(ctx, mpiAdapterName(c.Launcher), "--xirang-probe")
+	probe.Dir = workspace
+	probe.Env = assignmentEnvironment(parallelEnvironment(nil, c, workspace, 0))
+	probe.SysProcAttr = &syscall.SysProcAttr{Credential: cred, Pdeathsig: syscall.SIGKILL}
+	out, err := probe.CombinedOutput()
+	if err != nil || strings.TrimSpace(string(out)) != mpiadapter.AdapterVersion+" "+c.Launcher {
+		return fmt.Errorf("MPI launcher %s is unavailable to this task", c.Launcher)
+	}
+	if managedMPI(c.Launcher) && len(c.MpiBootstrapKey) != 32 {
+		return errors.New("missing MPI bootstrap credential")
+	}
+	return nil
+}
+
+func managedMPI(launcher string) bool {
+	if !mpiadapter.Managed(launcher) {
+		return false
+	}
+	path, err := exec.LookPath(mpiAdapterName(launcher))
+	if err != nil {
+		return false
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	return err == nil && filepath.Base(resolved) == "xirang-mpi-adapter"
 }
 
 func mpiAdapterName(launcher string) string { return "xirang-mpi-adapter-" + launcher }

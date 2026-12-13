@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xirang-grid/xirang/internal/domain"
@@ -37,8 +38,12 @@ var (
 
 type Repository interface {
 	PutBuild(context.Context, domain.Build) error
+	PutBuildWithAudit(context.Context, domain.Build, *domain.AuditEvent) error
 	GetBuild(context.Context, string) (domain.Build, error)
 	ListBuilds(context.Context, int) ([]domain.Build, error)
+	PublishedBuilds(context.Context, string) ([]domain.Build, error)
+	GetNode(context.Context, string) (domain.Node, error)
+	GetSharedSpace(context.Context, string) (domain.SharedSpace, error)
 	DeleteBuild(context.Context, string) error
 	GetBuildRetentionPolicy(context.Context) (domain.BuildRetentionPolicy, error)
 	PutBuildRetentionPolicy(context.Context, domain.BuildRetentionPolicy) error
@@ -80,7 +85,12 @@ func (registry StaticRegistry) Select(recipe domain.BuildRecipe) (Runner, bool) 
 func (registry StaticRegistry) Workers() []domain.BuildWorker {
 	workers := make([]domain.BuildWorker, 0, len(registry.Runners))
 	for _, runner := range registry.Runners {
-		if runner != nil {
+		if runner == nil {
+			continue
+		}
+		if reporter, ok := runner.(interface{ WorkerWithPlacement() domain.BuildWorker }); ok {
+			workers = append(workers, reporter.WorkerWithPlacement())
+		} else {
 			workers = append(workers, runner.Worker())
 		}
 	}
@@ -111,7 +121,16 @@ func (registry CompositeRegistry) Workers() []domain.BuildWorker {
 	return workers
 }
 
+// SharedFiles uses the authenticated storage worker for builds, including on remote sources.
+type SharedFiles interface {
+	LocalBuildRoot(context.Context, string, domain.Principal) (*os.Root, error)
+	DownloadBuildSource(context.Context, string, string, domain.Principal, io.Writer) error
+	PlanBuildPublication(context.Context, string, string, domain.Principal, []string) (string, error)
+	PublishBuildFile(context.Context, string, string, domain.Principal, io.Reader, bool) error
+}
+
 type Config struct {
+	SharedFiles          SharedFiles
 	SourceRoot           string
 	WorkspaceRoot        string
 	ArtifactRoot         string
@@ -132,6 +151,8 @@ type activeBuild struct {
 }
 
 type Service struct {
+	sharedFiles                                              SharedFiles
+	sharedSourceBytes                                        atomic.Int64
 	repository                                               Repository
 	sourceRoot, workspaceRoot, artifactRoot, artifactBaseURL string
 	registry                                                 RunnerRegistry
@@ -147,6 +168,7 @@ type Service struct {
 	sharedUID, sharedGID                                     int
 	activeMu                                                 sync.Mutex
 	active                                                   map[string]activeBuild
+	catalogMu                                                sync.Mutex
 	retentionMu                                              sync.RWMutex
 	retention                                                domain.BuildRetentionPolicy
 }
@@ -212,7 +234,7 @@ func New(repository Repository, config Config) (*Service, error) {
 		artifactRoot: config.ArtifactRoot, artifactBaseURL: strings.TrimRight(config.ArtifactBaseURL, "/"),
 		registry: registry, privateKey: privateKey, publicKey: publicKey,
 		signingKeyPath: config.SigningKeyPath, keyActivatedAt: time.Now().UTC(), now: time.Now,
-		sharedWorkspace:     config.SharedWorkspace,
+		sharedWorkspace: config.SharedWorkspace, sharedFiles: config.SharedFiles,
 		resolveSharedPath:   config.ResolveSharedPath,
 		authorizeSharedPath: config.AuthorizeSharedPath,
 		sharedUID:           sharedUID, sharedGID: sharedGID,
@@ -305,7 +327,9 @@ func (service *Service) Submit(ctx context.Context, recipe domain.BuildRecipe, a
 		environment["GOOS"], environment["GOARCH"] = "linux", recipe.Architecture
 		recipe.Environment = environment
 	}
-	source, publish, sourceDigest, runner, err := service.validateRecipe(ctx, recipe, actor)
+	var source buildSource
+	defer func() { source.close() }()
+	publish, sourceDigest, runner, err := service.validateRecipe(ctx, recipe, actor, &source)
 	if err != nil {
 		return domain.Build{}, err
 	}
@@ -320,18 +344,21 @@ func (service *Service) Submit(ctx context.Context, recipe domain.BuildRecipe, a
 		Status: domain.BuildStatusRunning, Recipe: recipe,
 		WorkerID: runner.Worker().ID, CreatedAt: now, StartedAt: now,
 	}
+	service.activeMu.Lock()
 	if err := service.repository.PutBuild(ctx, build); err != nil {
+		service.activeMu.Unlock()
 		return domain.Build{}, err
 	}
 	runCtx, cancel := context.WithCancel(context.Background())
-	service.activeMu.Lock()
 	service.active[build.ID] = activeBuild{cancel: cancel, canCancel: runner.Worker().SupportsCancellation}
 	service.activeMu.Unlock()
-	go service.execute(runCtx, build, source, publish, runner)
+	go service.execute(runCtx, build, source, publish, runner, actor)
+	source = buildSource{} // execute takes ownership of the pinned source.
 	return build, nil
 }
 
-func (service *Service) execute(ctx context.Context, build domain.Build, source, publish string, runner Runner) {
+func (service *Service) execute(ctx context.Context, build domain.Build, source buildSource, publish string, runner Runner, actor domain.Principal) {
+	defer source.close()
 	workspace := filepath.Join(service.workspaceRoot, build.ID)
 	defer func() {
 		service.activeMu.Lock()
@@ -346,14 +373,14 @@ func (service *Service) execute(ctx context.Context, build domain.Build, source,
 		build.Status, build.Failure = domain.BuildStatusFailed, bounded(acquireErr.Error(), 4096)
 	} else if err := ctx.Err(); err != nil {
 		build.Status, build.Failure = domain.BuildStatusCanceled, "native build canceled by administrator"
-	} else if err := copyTreeOwnedContext(ctx, source, workspace, service.sharedWorkspace, service.sharedUID, service.sharedGID); err != nil {
+	} else if err := source.copyTo(ctx, workspace, service.sharedWorkspace, service.sharedUID, service.sharedGID); err != nil {
 		if errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, context.Canceled) {
 			build.Status, build.Failure = domain.BuildStatusCanceled, "native build canceled by administrator"
 		} else {
 			build.Status, build.Failure = domain.BuildStatusFailed, bounded(err.Error(), 4096)
 		}
 	} else {
-		copiedDigest, digestErr := hashTreeContext(ctx, workspace)
+		copiedDigest, digestErr := hashTreeContext(ctx, os.DirFS(workspace))
 		if errors.Is(ctx.Err(), context.Canceled) {
 			build.Status, build.Failure = domain.BuildStatusCanceled, "native build canceled by administrator"
 		} else if digestErr != nil || !strings.EqualFold(copiedDigest, build.Recipe.SourceSHA256) {
@@ -367,6 +394,15 @@ func (service *Service) execute(ctx context.Context, build domain.Build, source,
 			logs, runErr := runner.Run(runCtx, workspace, build.Recipe)
 			cancel()
 			build.LogTail = boundedTail(logs, 64<<10)
+			if build.LogTail != "" {
+				observed := service.now().UTC()
+				if r, ok := runner.(interface{ LogsObservedAt() time.Time }); ok {
+					if at := r.LogsObservedAt(); !at.IsZero() {
+						observed = at.UTC()
+					}
+				}
+				build.LogsObservedAt = &observed
+			}
 			if errors.Is(ctx.Err(), context.Canceled) || errors.Is(runErr, context.Canceled) {
 				build.Status, build.Failure = domain.BuildStatusCanceled, "native build canceled by administrator"
 			} else if runErr != nil {
@@ -379,11 +415,11 @@ func (service *Service) execute(ctx context.Context, build domain.Build, source,
 				build.Artifact, runErr = service.finalizeArtifact(build, workspace, expectedDigest)
 				if runErr != nil {
 					build.Status, build.Failure = domain.BuildStatusFailed, bounded(runErr.Error(), 4096)
-				} else if publish != "" {
-					if publishErr := service.publishBuildOutput(filepath.Join(service.artifactRoot, build.ID, filepath.Base(build.Recipe.OutputPath)), publish); publishErr != nil {
+				} else if build.Recipe.OutputSpaceID != "" {
+					if publishErr := service.publishResult(ctx, build, actor, publish, ""); publishErr != nil {
 						build.Status, build.Failure = domain.BuildStatusFailed, bounded(publishErr.Error(), 4096)
 					} else if build.Recipe.Application != "" {
-						publishErr := service.publishBuildOutput(filepath.Join(service.artifactRoot, build.ID, filepath.Base(build.Recipe.OutputPath)+".spdx.json"), publish+".spdx.json")
+						publishErr := service.publishResult(ctx, build, actor, publish, ".spdx.json")
 						if publishErr != nil {
 							build.Status, build.Failure = domain.BuildStatusFailed, bounded(publishErr.Error(), 4096)
 						} else {
@@ -441,6 +477,8 @@ func (service *Service) UpdateRuntimeTargets(ctx context.Context, id string, nod
 	if actor.Role != "admin" {
 		return domain.Build{}, ErrForbidden
 	}
+	service.catalogMu.Lock()
+	defer service.catalogMu.Unlock()
 	build, err := service.repository.GetBuild(ctx, id)
 	if err != nil {
 		return domain.Build{}, err
@@ -451,23 +489,46 @@ func (service *Service) UpdateRuntimeTargets(ctx context.Context, id string, nod
 	if build.Status != domain.BuildStatusSucceeded || build.Artifact.Application == "" {
 		return domain.Build{}, ErrConflict
 	}
-	normalized, err := normalizeRuntimeNodeIDs(nodeIDs)
-	if err != nil {
-		return domain.Build{}, err
+	var normalized []string
+	if nodeIDs == nil {
+		return domain.Build{}, ErrInvalidRequest
+	}
+	if len(nodeIDs) != 0 {
+		normalized, err = normalizeRuntimeNodeIDs(nodeIDs)
+		if err != nil {
+			return domain.Build{}, err
+		}
+	}
+	if len(normalized) != 0 && service.sharedFiles != nil {
+		if err := service.compatibleNodes(ctx, normalized, build.Artifact.Architecture, build.Artifact.RuntimeRequirements); err != nil {
+			return domain.Build{}, err
+		}
+		path, err := service.sharedFiles.PlanBuildPublication(ctx, build.Recipe.OutputSpaceID, buildPublishPath(build.Recipe), actor, normalized)
+		if err != nil {
+			return domain.Build{}, err
+		}
+		uri := "file://" + path
+		if build.RegisteredSoftware {
+			uri = softwareURI(path)
+		}
+		if uri != build.Artifact.URI {
+			return domain.Build{}, fmt.Errorf("%w: published application mount has changed", ErrConflict)
+		}
 	}
 	now := service.now().UTC()
 	build.Recipe.RuntimeNodeIDs = append([]string(nil), normalized...)
 	build.Artifact.RuntimeNodeIDs = append([]string(nil), normalized...)
 	build.Artifact.RoutingUpdatedAt = &now
-	build.Artifact.RoutingApproved = true
-	if err := service.repository.PutBuild(ctx, build); err != nil {
-		return domain.Build{}, err
-	}
-	_ = service.repository.AppendAuditEvent(ctx, domain.AuditEvent{
+	build.Artifact.RoutingApproved = len(normalized) > 0
+	audit := &domain.AuditEvent{
 		ID:        "build_runtime_targets_" + build.ID + "_" + strconv.FormatInt(now.UnixNano(), 10),
 		ActorType: actor.AuthMethod, ActorID: actor.Subject, Action: "build.runtime_targets.updated",
 		TargetKind: "native_build", TargetID: build.ID, Outcome: "succeeded", OccurredAt: now,
-	})
+		Details: map[string]string{"approved": strconv.FormatBool(build.Artifact.RoutingApproved), "nodeIds": strings.Join(normalized, ",")},
+	}
+	if err := service.repository.PutBuildWithAudit(ctx, build, audit); err != nil {
+		return domain.Build{}, err
+	}
 	return build, nil
 }
 
@@ -475,37 +536,47 @@ func (service *Service) UpdateRuntimeTargets(ctx context.Context, id string, nod
 // first mapping wins if an administrator temporarily maps two variants to one node.
 func (service *Service) ResolveApplication(ctx context.Context, application string) ([]domain.NativeArtifactVariant, error) {
 	application = strings.TrimSpace(application)
-	if application == "" || len(application) > 128 {
+	if application == "" || len(application) > 128 || strings.ContainsRune(application, 0) {
 		return nil, ErrInvalidRequest
 	}
-	builds, err := service.repository.ListBuilds(ctx, 10_000)
-	if err != nil {
-		return nil, err
+	var builds []domain.Build
+	if sep := strings.LastIndex(application, "@build_"); sep >= 0 {
+		id := application[sep+1:]
+		b, err := service.repository.GetBuild(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if !b.Published() || softwareSelector(b) != application {
+			return nil, ErrNotFound
+		}
+		application = b.Artifact.Application
+		builds = []domain.Build{b}
+	} else {
+		var err error
+		builds, err = service.repository.PublishedBuilds(ctx, application)
+		if err != nil {
+			return nil, err
+		}
+		sortPublished(builds)
 	}
-	sort.SliceStable(builds, func(i, j int) bool {
-		left, right := builds[i].FinishedAt, builds[j].FinishedAt
-		if builds[i].Artifact.RoutingUpdatedAt != nil {
-			left = builds[i].Artifact.RoutingUpdatedAt
-		}
-		if builds[j].Artifact.RoutingUpdatedAt != nil {
-			right = builds[j].Artifact.RoutingUpdatedAt
-		}
-		if left == nil {
-			return false
-		}
-		if right == nil {
-			return true
-		}
-		return left.After(*right)
-	})
 	variants := make([]domain.NativeArtifactVariant, 0)
 	for _, build := range builds {
 		artifact := build.Artifact
-		if build.Status != domain.BuildStatusSucceeded || !artifact.RoutingApproved || artifact.Application != application || len(artifact.RuntimeNodeIDs) == 0 {
+		if !build.Published() || artifact.Application != application {
 			continue
 		}
+		if build.RegisteredSoftware {
+			ids, err := service.mountedTargets(ctx, build)
+			if err != nil {
+				return nil, err
+			}
+			if len(ids) == 0 {
+				continue
+			}
+			artifact.RuntimeNodeIDs = ids
+		}
 		signature, decodeErr := base64.StdEncoding.DecodeString(artifact.Signature)
-		if decodeErr != nil {
+		if decodeErr != nil || !validSoftwareSignature(artifact, signature) {
 			return nil, fmt.Errorf("%w: build %s has invalid artifact signature", ErrConflict, build.ID)
 		}
 		variants = append(variants, domain.NativeArtifactVariant{
@@ -519,6 +590,17 @@ func (service *Service) ResolveApplication(ctx context.Context, application stri
 		return nil, ErrNotFound
 	}
 	return variants, nil
+}
+
+// ActiveBuildIDs includes work waiting for a runner as well as running builds.
+func (service *Service) ActiveBuildIDs() []string {
+	service.activeMu.Lock()
+	defer service.activeMu.Unlock()
+	ids := make([]string, 0, len(service.active))
+	for id := range service.active {
+		ids = append(ids, id)
+	}
+	return ids
 }
 
 func (service *Service) Cancel(ctx context.Context, id string, actor domain.Principal) (domain.Build, error) {
@@ -537,6 +619,10 @@ func (service *Service) Cancel(ctx context.Context, id string, actor domain.Prin
 	if !ok {
 		service.activeMu.Unlock()
 		return domain.Build{}, ErrConflict
+	}
+	if build.Status == domain.BuildStatusCanceling {
+		service.activeMu.Unlock()
+		return build, nil
 	}
 	if !active.canCancel {
 		service.activeMu.Unlock()
@@ -587,6 +673,8 @@ func (service *Service) UpdateRetentionPolicy(ctx context.Context, policy domain
 }
 
 func (service *Service) Delete(ctx context.Context, id string, actor domain.Principal) (domain.BuildCleanupResult, error) {
+	service.catalogMu.Lock()
+	defer service.catalogMu.Unlock()
 	build, err := service.repository.GetBuild(ctx, id)
 	if err != nil {
 		return domain.BuildCleanupResult{}, err
@@ -597,10 +685,13 @@ func (service *Service) Delete(ctx context.Context, id string, actor domain.Prin
 	if !build.Status.Terminal() {
 		return domain.BuildCleanupResult{}, ErrConflict
 	}
-	result := service.removeBuildFiles(build)
+	if build.Published() {
+		return domain.BuildCleanupResult{}, fmt.Errorf("%w: remove all runtime targets before deleting published software", ErrConflict)
+	}
 	if err := service.repository.DeleteBuild(ctx, id); err != nil {
 		return domain.BuildCleanupResult{}, err
 	}
+	result := service.removeBuildFiles(build)
 	result.DeletedRecords = 1
 	now := service.now().UTC()
 	_ = service.repository.AppendAuditEvent(ctx, domain.AuditEvent{
@@ -614,6 +705,8 @@ func (service *Service) Cleanup(ctx context.Context, actor domain.Principal) (do
 	if actor.Role != "admin" && actor.Subject != "system" {
 		return domain.BuildCleanupResult{}, ErrForbidden
 	}
+	service.catalogMu.Lock()
+	defer service.catalogMu.Unlock()
 	builds, err := service.repository.ListBuilds(ctx, 10_000)
 	if err != nil {
 		return domain.BuildCleanupResult{}, err
@@ -626,10 +719,8 @@ func (service *Service) Cleanup(ctx context.Context, actor domain.Principal) (do
 		if !item.Status.Terminal() {
 			continue
 		}
-		// Successful builds contain the signed artifact identity and, for
-		// applications, the durable node-routing map. When preservation is
-		// enabled automated cleanup must keep the complete record together.
-		if policy.PreserveSuccessfulBuilds && item.Status == domain.BuildStatusSucceeded {
+		// Published versions have a separate lifetime from private builds.
+		if item.Published() || policy.PreserveSuccessfulBuilds && item.Status == domain.BuildStatusSucceeded {
 			continue
 		}
 		remove := terminalIndex >= policy.MaximumRecords || item.FinishedAt != nil && item.FinishedAt.Before(cutoff)
@@ -637,10 +728,10 @@ func (service *Service) Cleanup(ctx context.Context, actor domain.Principal) (do
 		if !remove {
 			continue
 		}
-		files := service.removeBuildFiles(item)
 		if err := service.repository.DeleteBuild(ctx, item.ID); err != nil {
 			return result, err
 		}
+		files := service.removeBuildFiles(item)
 		result.DeletedRecords++
 		result.DeletedArtifacts += files.DeletedArtifacts
 		result.ReclaimedBytes += files.ReclaimedBytes
@@ -687,10 +778,10 @@ func validRetention(policy domain.BuildRetentionPolicy) bool {
 	return policy.MaximumRecords >= 1 && policy.MaximumRecords <= 1000 && policy.MaximumAge >= 24*time.Hour && policy.MaximumAge <= 3650*24*time.Hour
 }
 
-func (service *Service) validateRecipe(ctx context.Context, recipe domain.BuildRecipe, actor domain.Principal) (string, string, string, Runner, error) {
+func (service *Service) validateRecipe(ctx context.Context, recipe domain.BuildRecipe, actor domain.Principal, source *buildSource) (string, string, Runner, error) {
 	runner, available := service.registry.Select(recipe)
 	if !available {
-		return "", "", "", nil, fmt.Errorf("%w: no ready worker for builder architecture, node, toolchain, and target matrix", ErrUnavailable)
+		return "", "", nil, fmt.Errorf("%w: no ready worker for builder architecture, node, toolchain, and target matrix", ErrUnavailable)
 	}
 	worker := runner.Worker()
 	builderArchitecture := recipe.BuilderArchitecture
@@ -703,93 +794,102 @@ func (service *Service) validateRecipe(ctx context.Context, recipe domain.BuildR
 		len(buildSteps(recipe)) == 0 || len(buildSteps(recipe)) > 16 || len(recipe.Environment) > 128 ||
 		(recipe.SourceSHA256 != "" && len(recipe.SourceSHA256) != 64) || recipe.MilliCPU < 10 || recipe.MemoryBytes <= 0 ||
 		recipe.Timeout <= 0 || recipe.Timeout > 2*time.Hour || runtimecompat.ValidateRequirements(recipe.RuntimeRequirements) != nil {
-		return "", "", "", nil, ErrInvalidRequest
+		return "", "", nil, ErrInvalidRequest
 	}
 	if recipe.Application != "" {
 		if len(recipe.Application) > 128 || strings.ContainsRune(recipe.Application, '\x00') || strings.TrimSpace(recipe.Variant) == "" || len(recipe.Variant) > 128 || strings.ContainsRune(recipe.Variant, '\x00') ||
 			recipe.OutputSpaceID == "" || !safeRelative(recipe.RuntimeEntrypoint) {
-			return "", "", "", nil, ErrInvalidRequest
+			return "", "", nil, ErrInvalidRequest
 		}
 		normalized, normalizeErr := normalizeRuntimeNodeIDs(recipe.RuntimeNodeIDs)
 		if normalizeErr != nil {
-			return "", "", "", nil, normalizeErr
+			return "", "", nil, normalizeErr
 		}
 		recipe.RuntimeNodeIDs = normalized
 	}
-	if !workerSupports(worker, recipe) || !safeRelative(recipe.SourcePath) || !safeRelative(recipe.OutputPath) {
-		return "", "", "", nil, ErrInvalidRequest
-	}
-	source := filepath.Join(service.sourceRoot, filepath.FromSlash(recipe.SourcePath))
-	if recipe.SourceSpaceID != "" {
-		if service.resolveSharedPath == nil || actor.Role != "admin" && service.authorizeSharedPath == nil {
-			return "", "", "", nil, ErrInvalidRequest
-		}
-		if actor.Role != "admin" {
-			if authorizeErr := service.authorizeSharedPath(ctx, recipe.SourceSpaceID, recipe.SourcePath, actor, false); authorizeErr != nil {
-				return "", "", "", nil, fmt.Errorf("%w: source shared path is not owned by the builder", ErrForbidden)
-			}
-		}
-		var resolveErr error
-		source, resolveErr = service.resolveSharedPath(ctx, recipe.SourceSpaceID, recipe.SourcePath)
-		if resolveErr != nil {
-			return "", "", "", nil, fmt.Errorf("%w: source shared path unavailable: %v", ErrInvalidRequest, resolveErr)
-		}
-	} else if actor.Role != "admin" {
-		return "", "", "", nil, fmt.Errorf("%w: non-administrators must build from an owned shared path", ErrForbidden)
-	}
-	resolved, err := filepath.EvalSymlinks(source)
-	if err != nil {
-		return "", "", "", nil, fmt.Errorf("%w: source unavailable", ErrInvalidRequest)
-	}
-	if recipe.SourceSpaceID == "" && !inside(service.sourceRoot, resolved) {
-		return "", "", "", nil, fmt.Errorf("%w: source escapes configured root", ErrInvalidRequest)
-	}
-	digest, err := hashTreeContext(ctx, resolved)
-	if err != nil {
-		return "", "", "", nil, err
-	}
-	if recipe.SourceSHA256 != "" && !strings.EqualFold(digest, recipe.SourceSHA256) {
-		return "", "", "", nil, fmt.Errorf("%w: source checksum mismatch", ErrInvalidRequest)
+	if !workerSupports(worker, recipe) || !safeRelative(recipe.OutputPath) {
+		return "", "", nil, ErrInvalidRequest
 	}
 	for _, step := range buildSteps(recipe) {
 		if len(step) == 0 || len(step) > 64 {
-			return "", "", "", nil, ErrInvalidRequest
+			return "", "", nil, ErrInvalidRequest
 		}
 		for _, part := range step {
 			if part == "" || len(part) > 4096 || strings.ContainsRune(part, '\x00') {
-				return "", "", "", nil, ErrInvalidRequest
+				return "", "", nil, ErrInvalidRequest
 			}
 		}
 	}
 	for name, value := range recipe.Environment {
 		if name == "" || len(name) > 128 || strings.ContainsAny(name, "=\x00") || len(value) > 8192 || strings.ContainsRune(value, '\x00') ||
 			strings.HasPrefix(name, "XIRANG_") || name == "PATH" || name == "HOME" || name == "LANG" || name == "SOURCE_DATE_EPOCH" {
-			return "", "", "", nil, ErrInvalidRequest
+			return "", "", nil, ErrInvalidRequest
 		}
 	}
 	publish := ""
 	if recipe.OutputSpaceID != "" {
-		if service.resolveSharedPath == nil || actor.Role != "admin" && service.authorizeSharedPath == nil {
-			return "", "", "", nil, ErrInvalidRequest
+		target := buildPublishPath(recipe)
+		if !validSharedBuildPath(target) || target == "/" {
+			return "", "", nil, ErrInvalidRequest
 		}
-		publishPath := recipe.PublishPath
-		if publishPath == "" {
-			publishPath = recipe.OutputPath
+		if recipe.OutputSpaceID == domain.BuildSpaceID && actor.Role != "admin" {
+			return "", "", nil, fmt.Errorf("%w: only administrators can publish to Build", ErrForbidden)
 		}
-		if !safeRelative(publishPath) {
-			return "", "", "", nil, ErrInvalidRequest
-		}
-		if actor.Role != "admin" {
-			if authorizeErr := service.authorizeSharedPath(ctx, recipe.OutputSpaceID, publishPath, actor, true); authorizeErr != nil {
-				return "", "", "", nil, fmt.Errorf("%w: output shared path is not writable by the builder", ErrForbidden)
+		var err error
+		if service.sharedFiles != nil {
+			var runtimeNodes []string
+			if recipe.Application != "" {
+				runtimeNodes = recipe.RuntimeNodeIDs
+				if err := service.compatibleNodes(ctx, runtimeNodes, recipe.Architecture, recipe.RuntimeRequirements); err != nil {
+					return "", "", nil, err
+				}
 			}
+			publish, err = service.sharedFiles.PlanBuildPublication(ctx, recipe.OutputSpaceID, target, actor, runtimeNodes)
+		} else {
+			publish, err = service.localSharedBuildPath(ctx, recipe.OutputSpaceID, target, actor, true)
 		}
-		publish, err = service.resolveSharedPath(ctx, recipe.OutputSpaceID, publishPath)
 		if err != nil {
-			return "", "", "", nil, fmt.Errorf("%w: output shared path unavailable: %v", ErrInvalidRequest, err)
+			return "", "", nil, err
 		}
 	}
-	return resolved, publish, digest, runner, nil
+	var err error
+	if recipe.SourceSpaceID != "" {
+		if !validSharedBuildPath(recipe.SourcePath) {
+			return "", "", nil, ErrInvalidRequest
+		}
+		if service.sharedFiles != nil {
+			*source, err = service.sharedBuildSource(ctx, recipe, actor)
+		} else {
+			var path string
+			path, err = service.localSharedBuildPath(ctx, recipe.SourceSpaceID, recipe.SourcePath, actor, false)
+			if err == nil {
+				*source, err = openBuildSource(path)
+			}
+		}
+	} else {
+		if actor.Role != "admin" {
+			return "", "", nil, fmt.Errorf("%w: select a shared source directory", ErrForbidden)
+		}
+		if !safeRelative(recipe.SourcePath) {
+			return "", "", nil, ErrInvalidRequest
+		}
+		path, e := filepath.EvalSymlinks(filepath.Join(service.sourceRoot, recipe.SourcePath))
+		if e != nil || !inside(service.sourceRoot, path) {
+			return "", "", nil, fmt.Errorf("%w: source unavailable", ErrInvalidRequest)
+		}
+		*source, err = openBuildSource(path)
+	}
+	if err != nil {
+		return "", "", nil, err
+	}
+	digest, err := hashTreeContext(ctx, source.tree)
+	if err != nil {
+		return "", "", nil, err
+	}
+	if recipe.SourceSHA256 != "" && !strings.EqualFold(digest, recipe.SourceSHA256) {
+		return "", "", nil, fmt.Errorf("%w: source checksum mismatch", ErrInvalidRequest)
+	}
+	return publish, digest, runner, nil
 }
 
 func principalID(principal domain.Principal) string {
@@ -929,14 +1029,11 @@ func (service *Service) finalizeArtifact(build domain.Build, workspace string, e
 		uri = service.artifactBaseURL + "/" + build.ID + "/" + name
 		sbomURI = service.artifactBaseURL + "/" + build.ID + "/" + sbomName
 	}
-	service.keyMu.RLock()
-	signature := ed25519.Sign(service.privateKey, digest[:])
-	publicKey := append(ed25519.PublicKey(nil), service.publicKey...)
-	service.keyMu.RUnlock()
+	signature, publicKey := service.signArtifactDigest(digest[:])
 	routingUpdatedAt := service.now().UTC()
 	return domain.BuildArtifact{
-		URI: uri, SHA256: digestText, Signature: base64.StdEncoding.EncodeToString(signature),
-		PublicKey: base64.StdEncoding.EncodeToString(publicKey), Architecture: build.Recipe.Architecture,
+		URI: uri, SHA256: digestText, Signature: signature,
+		PublicKey: publicKey, Architecture: build.Recipe.Architecture,
 		ABI: abi, Toolchain: build.Recipe.Toolchain, SBOMURI: sbomURI,
 		Application: build.Recipe.Application, Variant: build.Recipe.Variant,
 		Entrypoint: build.Recipe.RuntimeEntrypoint, RuntimeNodeIDs: append([]string(nil), build.Recipe.RuntimeNodeIDs...),
@@ -944,6 +1041,12 @@ func (service *Service) finalizeArtifact(build domain.Build, workspace string, e
 		RoutingUpdatedAt:    &routingUpdatedAt,
 		RoutingApproved:     build.Recipe.Application != "",
 	}, nil
+}
+
+func (service *Service) signArtifactDigest(digest []byte) (signature, publicKey string) {
+	service.keyMu.RLock()
+	defer service.keyMu.RUnlock()
+	return base64.StdEncoding.EncodeToString(ed25519.Sign(service.privateKey, digest)), base64.StdEncoding.EncodeToString(service.publicKey)
 }
 
 func cloneStringValues(values map[string]string) map[string]string {
@@ -1018,10 +1121,10 @@ func persistSigningKey(path string, privateKey ed25519.PrivateKey) error {
 	return directoryHandle.Sync()
 }
 
-func hashTreeContext(ctx context.Context, root string) (string, error) {
+func hashTreeContext(ctx context.Context, root fs.FS) (string, error) {
 	hash := sha256.New()
 	var paths []string
-	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+	err := fs.WalkDir(root, ".", func(path string, entry fs.DirEntry, err error) error {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
@@ -1032,8 +1135,7 @@ func hashTreeContext(ctx context.Context, root string) (string, error) {
 			return errors.New("source tree cannot contain symbolic links")
 		}
 		if entry.Type().IsRegular() {
-			relative, _ := filepath.Rel(root, path)
-			paths = append(paths, relative)
+			paths = append(paths, path)
 		}
 		return nil
 	})
@@ -1046,7 +1148,7 @@ func hashTreeContext(ctx context.Context, root string) (string, error) {
 			return "", err
 		}
 		_, _ = io.WriteString(hash, filepath.ToSlash(relative)+"\x00")
-		file, err := os.Open(filepath.Join(root, relative))
+		file, err := root.Open(relative)
 		if err != nil {
 			return "", err
 		}
@@ -1062,15 +1164,14 @@ func hashTreeContext(ctx context.Context, root string) (string, error) {
 	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
-func copyTreeOwnedContext(ctx context.Context, source, destination string, sharedWorkspace bool, sharedUID, sharedGID int) error {
-	return filepath.WalkDir(source, func(path string, entry fs.DirEntry, err error) error {
+func copyTreeOwnedContext(ctx context.Context, source fs.FS, destination string, sharedWorkspace bool, sharedUID, sharedGID int) error {
+	return fs.WalkDir(source, ".", func(relative string, entry fs.DirEntry, err error) error {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
 		}
 		if err != nil {
 			return err
 		}
-		relative, _ := filepath.Rel(source, path)
 		target := filepath.Join(destination, relative)
 		if entry.IsDir() {
 			mode := os.FileMode(0o750)
@@ -1102,7 +1203,7 @@ func copyTreeOwnedContext(ctx context.Context, source, destination string, share
 					mode = 0o770
 				}
 			}
-			input, err := os.Open(path)
+			input, err := source.Open(relative)
 			if err != nil {
 				return fmt.Errorf("read build source %s: %w", relative, err)
 			}
@@ -1207,4 +1308,23 @@ func boundedTail(value string, maximum int) string {
 		return value[len(value)-maximum:]
 	}
 	return value
+}
+
+func sortPublished(builds []domain.Build) {
+	sort.SliceStable(builds, func(i, j int) bool {
+		left, right := builds[i].FinishedAt, builds[j].FinishedAt
+		if builds[i].Artifact.RoutingUpdatedAt != nil {
+			left = builds[i].Artifact.RoutingUpdatedAt
+		}
+		if builds[j].Artifact.RoutingUpdatedAt != nil {
+			right = builds[j].Artifact.RoutingUpdatedAt
+		}
+		if left == nil {
+			return false
+		}
+		if right == nil {
+			return true
+		}
+		return left.After(*right)
+	})
 }

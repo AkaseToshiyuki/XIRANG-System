@@ -4,11 +4,14 @@ import (
 	"bufio"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/xirang-grid/xirang/internal/domain"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -151,13 +154,9 @@ func probeDeviceAuthorization(ctx context.Context, executor *NativeExecutor, res
 	if err != nil {
 		return false, false, err
 	}
-	unassigned := "-"
-	// NVIDIA's proprietary userspace probes every numbered peer during CUDA
-	// initialization, and the production authorization intentionally permits
-	// those peers. Validate the selected node and shared control devices here;
-	// strict peer denial is tested only for resource types that support it.
-	if len(paths) > 1 && resource != "nvidia.com/gpu" {
-		unassigned = paths[1]
+	allPaths, err := json.Marshal(paths)
+	if err != nil {
+		return false, false, err
 	}
 	command := &xirangv1.RunAssignment{
 		AssignmentId: "executor-probe-device", JobId: "executor-probe-device", Attempt: 1,
@@ -165,7 +164,7 @@ func probeDeviceAuthorization(ctx context.Context, executor *NativeExecutor, res
 			Uri: "file://" + executable, Sha256: fmt.Sprintf("%x", sha256.Sum256(artifact)),
 			Architecture: runtime.GOARCH, Entrypoint: "xirang-agent",
 		},
-		Arguments: []string{"__executor-device-workload", paths[0], unassigned},
+		Arguments: []string{"__executor-device-workload", resource, string(allPaths)},
 		Resources: &xirangv1.ResourceRequest{
 			MilliCpu: 250, MemoryBytes: 128 << 20, Devices: map[string]int64{resource: 1},
 		},
@@ -185,18 +184,44 @@ func probeDeviceAuthorization(ctx context.Context, executor *NativeExecutor, res
 	return strings.Contains(output, "assigned-open=true"), strings.Contains(output, "unassigned-denied=true"), nil
 }
 
-func RunExecutorDeviceWorkload(assigned, unassigned string) error {
+func RunExecutorDeviceWorkload(resource, inventory string) error {
+	var paths []string
+	var selection map[string][]string
+	if err := json.Unmarshal([]byte(inventory), &paths); err != nil {
+		return err
+	}
+	if err := json.Unmarshal([]byte(os.Getenv("XIRANG_ASSIGNED_DEVICES")), &selection); err != nil {
+		return err
+	}
+	picked := selection[resource]
+	if len(picked) != 1 || !slices.Contains(paths, picked[0]) {
+		return errors.New("probe did not receive an inventoried device")
+	}
+	assigned := picked[0]
+
 	assignedFile, err := os.OpenFile(assigned, os.O_RDWR, 0)
 	if err != nil {
 		return fmt.Errorf("open assigned device: %w", err)
 	}
 	_ = assignedFile.Close()
+	if resource == domain.AMDResource {
+		kfd, err := os.OpenFile("/dev/kfd", os.O_RDWR, 0)
+		if err != nil {
+			return fmt.Errorf("open selected GPU compute interface: %w", err)
+		}
+		if err := kfd.Close(); err != nil {
+			return err
+		}
+	}
 	fmt.Println("assigned-open=true")
-	if unassigned == "-" {
+	// NVIDIA userspace requires peer devices for initialization. Other resources
+	// must reject a different inventoried device, regardless of NUMA ordering.
+	other := slices.DeleteFunc(paths, func(p string) bool { return p == assigned })
+	if resource == "nvidia.com/gpu" || len(other) == 0 {
 		fmt.Println("unassigned-denied=false")
 		return nil
 	}
-	unassignedFile, err := os.OpenFile(unassigned, os.O_RDWR, 0)
+	unassignedFile, err := os.OpenFile(other[0], os.O_RDWR, 0)
 	if err == nil {
 		_ = unassignedFile.Close()
 		return errors.New("unassigned device was accessible")

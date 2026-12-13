@@ -12,6 +12,8 @@ type QueuePolicy struct {
 	ResourceQuota           ResourceVector `json:"resourceQuota"`
 	ProjectResourceQuota    ResourceVector `json:"projectResourceQuota"`
 	Backfill                bool           `json:"backfill"`
+	PreemptionGroupIDs      []string       `json:"preemptionGroupIds,omitempty"`
+	MaxGroupPriority        int32          `json:"maxGroupPriority"`
 	AllowPreemption         bool           `json:"allowPreemption"`
 	Preemptible             bool           `json:"preemptible"`
 	PreemptionGraceSeconds  int32          `json:"preemptionGraceSeconds,omitempty"`
