@@ -51,8 +51,8 @@ can inspect node status and manage only their own jobs.
 
 In Identity management, an administrator can choose a default user group for
 future registrations or leave it unset. Changing the setting never rewrites
-existing memberships. XIRANG accounts are control-plane identities and do not
-create Linux users on cluster nodes.
+existing memberships. Nodes configured for automatic compute accounts synchronize
+restricted Linux identities for authorized compute terminals and personal storage.
 
 ## Keyboard and language controls
 
@@ -602,12 +602,11 @@ management role cannot be removed while that service is active.
 
 ## Connect to a node terminal
 
-Users with `jobs.manage` permission (including user, operator and admin roles)
-can open **Terminal access**. Select a node and enter that node's SSH username
-and password in the login panel inside the terminal. Only the terminal is blocked
-while signing in; navigation, the node selector and page settings remain available. XIRANG uses the controller as the SSH client;
-the target SSH server determines the account's operating-system permissions.
-XIRANG accounts are separate from node accounts and do not create SSH accounts.
+In **Terminal access**, select the target node. For a **Compute terminal**, create
+or select a compute workload and enter your XIRANG password once it is running.
+Administrators can choose **Administrator SSH** and sign in with a node SSH
+username and password. The system account determines their permissions on the
+node. The controller acts as the SSH client for both connection types.
 
 Type directly in the terminal. Enter, Tab, arrow keys and Ctrl-C work as in an
 SSH client; the terminal resizes with the page. Run installed command-line tools,

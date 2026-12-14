@@ -8,13 +8,18 @@ RELEASE_SIGNING_PUBLIC_KEY=
 VERIFIER_SHA256='3a2f9789017e3672d9309efb8489710c77b6a17cdbb5610050c198787d9e23c2'
 load_verifier() {
     verifier=/etc/xirang/release-signing.pub
-    [ -f "$verifier" ] && [ -r "$verifier" ] ||
+    # The host config directory may be searchable only by root and the
+    # service group. Use the same privilege boundary as the state checks.
+    # For --destdir, run_root always runs as the invoking user.
+    run_root test -f "$verifier" && ! run_root test -L "$verifier" ||
         fail "Provision the release verification file as described in docs/user/LIFECYCLE.md"
-    [ "$(wc -c < "$verifier")" -le 4096 ] || fail "Invalid verification file"
-    RELEASE_SIGNING_PUBLIC_KEY=$(cat "$verifier")
+    size=$(run_root wc -c "$verifier" | awk '{print $1}')
+    [ "${size:-4097}" -le 4096 ] || fail "Invalid verification file"
+    digest=$(run_root sha256sum "$verifier") || fail "Cannot hash verification file"
+    [ "${digest%% *}" = "$VERIFIER_SHA256" ] || fail "Release verification file fingerprint mismatch"
+    RELEASE_SIGNING_PUBLIC_KEY=$(run_root cat "$verifier") || fail "Cannot load verification file"
     actual=$(printf '%s\n' "$RELEASE_SIGNING_PUBLIC_KEY" | sha256sum | awk '{print $1}')
-    [ "$actual" = "$VERIFIER_SHA256" ] && [ "$(sha256sum "$verifier" | awk '{print $1}')" = "$actual" ] ||
-        fail "Release verification file fingerprint mismatch"
+    [ "$actual" = "$VERIFIER_SHA256" ] || fail "Release verification file fingerprint mismatch"
 }
 
 REPOSITORY=${XIRANG_GITHUB_REPOSITORY:-AkaseToshiyuki/XIRANG-System}

@@ -23,9 +23,11 @@
 ```sh
 test -f "$VERIFIER_FILE" &&
   sudo install -D -o root -g root -m 0644 "$VERIFIER_FILE" /etc/xirang/release-signing.pub
-sha256sum /etc/xirang/release-signing.pub
+sudo sha256sum /etc/xirang/release-signing.pub
 ./install.sh --help
 ```
+
+验签文件须为普通文件。配置目录权限为 `0750` 时，系统安装流程会通过已有的 sudo 授权读取验签文件。使用 `--destdir` 暂存时，签名校验要求当前用户能直接读取该文件。
 
 没有验签材料时，可对单个本地包使用独立渠道确认的摘要。仅从同一下载地址取得校验和不足以建立信任。签名更新仍需在各节点部署验签文件。
 

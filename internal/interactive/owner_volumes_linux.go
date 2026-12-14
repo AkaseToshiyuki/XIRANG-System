@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/xirang-grid/xirang/internal/domain"
 	"github.com/xirang-grid/xirang/internal/ownerstorage"
@@ -47,9 +48,39 @@ func RecordComputeStorage(plan domain.ComputeAccountPlan) error {
 	return writeJSONAtomic(filepath.Join(DefaultStateDirectory, "accounts", "storage-policy.json"), policy, 0600)
 }
 
+// OwnerVolumeLinker shares a small retry budget across a single, sequential
+// account sync. Mount and generation checks are never cached between users.
+type OwnerVolumeLinker struct {
+	retries int
+}
+
+func (l *OwnerVolumeLinker) verify(ctx context.Context, v domain.OwnerVolume, check func(domain.OwnerVolume) error) error {
+	// An NFS client grant may still be propagating when a new node receives
+	// its roster. Retry before treating a missing target as a stale link.
+	delays := [...]time.Duration{250 * time.Millisecond, 750 * time.Millisecond, 2 * time.Second, 3 * time.Second}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := check(v)
+		var p *os.PathError
+		if err == nil || v.Source || l.retries >= len(delays) ||
+			!errors.As(err, &p) || p.Op != "lstat" || p.Path != ownerstorage.MountPath(v.SpaceID) ||
+			(!errors.Is(p.Err, syscall.EACCES) && !errors.Is(p.Err, syscall.ESTALE)) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delays[l.retries]):
+			l.retries++
+		}
+	}
+}
+
 // The user can replace the shortcut in their home but cannot change another
 // owner's targets or cause a privileged write through the shortcut.
-func LinkOwnerVolumes(ctx context.Context, account domain.ComputeAccount, volumes []domain.OwnerVolume, build *domain.BuildVolume) error {
+func (l *OwnerVolumeLinker) Link(ctx context.Context, account domain.ComputeAccount, volumes []domain.OwnerVolume, build *domain.BuildVolume) error {
 	if account.Status != domain.UserStatusActive {
 		return nil
 	}
@@ -81,7 +112,10 @@ func LinkOwnerVolumes(ctx context.Context, account domain.ComputeAccount, volume
 		if v.ProvisionOnly {
 			continue
 		}
-		if err := ownerstorage.VerifyMount(v); err != nil {
+		if err := l.verify(ctx, v, ownerstorage.VerifyMount); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			failures = append(failures, fmt.Errorf("verify %s: %w", v.SpaceID, err))
 			continue
 		}
@@ -121,6 +155,9 @@ func LinkOwnerVolumes(ctx context.Context, account domain.ComputeAccount, volume
 				names[v.Name] = v.SpaceID
 			}
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	entries, err := os.ReadDir(view)
 	if err != nil {

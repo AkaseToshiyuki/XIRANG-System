@@ -34,6 +34,51 @@ service_configured() {
     fi
 }
 
+# A successful start of a Type=simple unit can precede an exec failure.
+# The Agent pulls in both timers via Wants; they need not be enabled on
+# their own. Probe each separately (is-active with multiple units means ANY).
+check_managed_startup() (
+    stable=0
+    attempt=0
+    while [ "${attempt}" -lt 10 ]; do
+        pending=
+        if ! service_configured xirang-agent; then
+            pending=xirang-agent.service
+        elif command -v systemctl >/dev/null 2>&1; then
+            for unit in xirang-compute-accounts.timer xirang-native-update.timer; do
+                if ! systemctl is-active --quiet "${unit}"; then
+                    pending=${unit}
+                    break
+                fi
+            done
+        fi
+        if [ -z "${pending}" ]; then
+            if [ "${stable}" = 1 ]; then
+                return 0
+            fi
+            stable=1
+        else
+            stable=0
+            failed=${pending}
+        fi
+        attempt=$((attempt + 1))
+        sleep 1
+    done
+    echo "Managed-node startup not confirmed. Check ${failed:-xirang-agent.service} and its service log. Preserve the current enrollment." >&2
+    return 1
+)
+
+show_node_ssh_setup() (
+    echo "For Web terminals, set the node's management address and SSH user in the controller."
+    host_key=/etc/ssh/ssh_host_ed25519_key.pub
+    if [ -s "${host_key}" ] && fingerprint=$(ssh-keygen -lf "${host_key}" -E sha256); then
+        printf 'Node SSH host fingerprint: %s\n' "$(printf '%s\n' "${fingerprint}" | awk 'NR==1 {print $2}')"
+        echo "Verify this fingerprint, then pin ${host_key} on the controller with xirang-pin-node-host (see the deployment guide)."
+    else
+        echo "Check the SSH host key on this node and configure the controller's trusted hosts before opening a terminal." >&2
+    fi
+)
+
 prepare_controller_ssh() {
     host_key=/etc/ssh/ssh_host_ed25519_key.pub
     host_public_key=
@@ -296,6 +341,7 @@ install -m 0755 "${SOURCE_DIR}/bin/xirangd" "${DESTDIR}${PREFIX}/bin/xirangd"
 install -m 0755 "${SOURCE_DIR}/bin/xirang-agent" "${DESTDIR}${PREFIX}/bin/xirang-agent"
 install -m 0755 "${SOURCE_DIR}/bin/xirangctl" "${DESTDIR}${PREFIX}/bin/xirangctl"
 install -m 0755 "${SOURCE_DIR}/bin/xirang-maint" "${DESTDIR}${PREFIX}/bin/xirang-maint"
+install -m 0755 "${SOURCE_DIR}/deploy/install/pin-node-host.py" "${DESTDIR}${PREFIX}/bin/xirang-pin-node-host"
 if [ -f "${SOURCE_DIR}/bin/xirang-interactive" ]; then
     install -m 0755 "${SOURCE_DIR}/bin/xirang-interactive" "${DESTDIR}${PREFIX}/bin/xirang-interactive"
     ln -sf xirang-interactive "${DESTDIR}${PREFIX}/bin/xirang-interactive-login"
@@ -371,7 +417,10 @@ elif [ -d "${SOURCE_DIR}/deploy/openrc" ]; then
     install -m 0755 "${SOURCE_DIR}"/deploy/openrc/* "${DESTDIR}/etc/init.d/"
 fi
 if [ -d "${SOURCE_DIR}/deploy/config" ]; then
-    install -d "${DESTDIR}/etc/xirang"
+    # Re-running install -d without a mode widens the live 0750 directory.
+    if [ ! -d "${DESTDIR}/etc/xirang" ]; then
+        install -d -m 0750 "${DESTDIR}/etc/xirang"
+    fi
     install -m 0640 "${SOURCE_DIR}"/deploy/config/*.example "${DESTDIR}/etc/xirang/"
 fi
 
@@ -588,6 +637,7 @@ AUTHORIZE_CONTROLLER
                 rc-update add xirang-agent default
                 rc-service xirang-agent start
             fi
+            check_managed_startup
             if [ "${wait_for_approval}" -eq 1 ]; then
                 pairing_code_file=/var/lib/xirang-agent/.bootstrap-pairing-code
                 pairing_wait=0
@@ -603,8 +653,10 @@ AUTHORIZE_CONTROLLER
                     exit 1
                 fi
             else
-                echo "Managed-node deployment completed."
+                echo "Local Agent started."
             fi
+            echo "After enrollment, confirm the node is ready and check the mount scope of restricted shares."
+            show_node_ssh_setup
             ;;
         *)
             echo "Unknown deployment role; installation is complete but no service was enrolled." >&2

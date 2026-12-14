@@ -169,16 +169,48 @@ Choose `node`, then one enrollment method:
 After enrollment, the Agent reports hardware and interfaces and probes available
 paths to known cluster nodes.
 
+### Verify a newly enrolled node
+
+1. Confirm that the controller shows the node as ready, check its roles and set
+   its management address and SSH user. On systemd hosts the wizard checks Agent
+   startup, boot enablement, and both the account and update timers. Check
+   connectivity from the controller separately.
+2. From a trusted console on the node, run
+   `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub -E sha256` and compare the
+   fingerprint with the wizard output. Copy that **public** key to the controller
+   as `node-host.pub`. On the controller, set
+   `NODE_IP` to the registered management IP and `HOST_FINGERPRINT` to the full
+   `SHA256:…` fingerprint from the trusted console. Run
+
+   ```sh
+   sudo -u xirang -- /usr/local/bin/xirang-pin-node-host \
+     --address "$NODE_IP" --fingerprint "$HOST_FINGERPRINT" < node-host.pub
+   ```
+
+   If the controller lacks this tool, run `deploy/install/pin-node-host.py`
+   from a verified release containing the helper as `xirang` with `/usr/bin/python3 -I`.
+   The helper supports Ed25519 host keys on the default SSH port. For a custom
+   trust file, pass `--known-hosts` with the controller's `--terminal-known-hosts`
+   path. Rechecking the same key is safe. If an existing key conflicts, verify
+   the machine's identity and any key rotation before proceeding.
+3. Review mount scopes in Shared storage. Dynamic all-node volumes include new
+   nodes automatically. For a primary volume restricted to selected nodes, append
+   the new node only if authorized and retain the previous selection. Build follows
+   the primary volume. After account sync, check personal directories and Build
+   from a compute terminal.
+
 ## Accounts and service identities
 
-XIRANG Web accounts are virtual control-plane identities. Registering or approving
-a user does not create a Linux login account on any node. The administrator may
+XIRANG Web accounts are control-plane identities. With automatic compute accounts
+enabled, nodes provision restricted Linux accounts with the `XIRANG-` prefix from
+the controller roster for authorized compute terminals and personal storage.
+The administrator may
 select a default user group for future registrations in Identity management, or
 leave the default unset.
 
-The native package creates only non-login service identities. Browser terminals
-authenticate to the target node with the SSH username and password entered by the
-user; provision trusted host keys in the controller's `--terminal-known-hosts` file.
+Compute terminals use the XIRANG account password. Administrator SSH uses the
+target node's SSH username and password. Both require trusted host keys in the
+controller's `--terminal-known-hosts` file.
 The legacy Agent PTY identity `xirang-operator` is not used by the browser SSH path. Native assignments
 receive temporary numeric UIDs from `200000-265535` by default; these identities
 exist only while work is active and are not written to `/etc/passwd`. The range can

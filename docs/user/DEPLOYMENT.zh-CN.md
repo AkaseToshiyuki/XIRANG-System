@@ -146,14 +146,39 @@ Token 位于控制节点 `/var/lib/xirang/admin.token`，文件权限仅允许�
 
 接入后 Agent 会汇报硬件与网卡信息，并探测与已知节点之间的可用链路。
 
+### 接入后核对
+
+1. 在控制台确认节点为“就绪”，核对角色，设置管理地址和 SSH 用户。向导在
+   systemd 上检查 Agent 的开机自启、运行状态，以及账户同步和热更新定时器。
+   本机启动成功后，还需验证主控能连接节点。
+2. 在新机的可信终端用 `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub -E sha256`
+   核对安装向导显示的指纹。将该 **公钥** 复制到主控，命名为 `node-host.pub`。
+   在主控执行下列命令。`NODE_IP` 为已登记的管理 IP，
+   `HOST_FINGERPRINT` 为从可信终端核对的完整 `SHA256:…` 指纹。
+
+   ```sh
+   sudo -u xirang -- /usr/local/bin/xirang-pin-node-host \
+     --address "$NODE_IP" --fingerprint "$HOST_FINGERPRINT" < node-host.pub
+   ```
+
+   若主控尚未安装此工具，可从包含该工具的已验证安装包中取出
+   `deploy/install/pin-node-host.py`，用 `/usr/bin/python3 -I` 以 `xirang` 身份运行。
+   此命令适用于默认 SSH 端口和 Ed25519 主机密钥。自定义信任文件时，
+   用 `--known-hosts` 指定与主控 `--terminal-known-hosts` 一致的路径。
+   同一密钥可重复核验。若已有密钥冲突，先核对设备身份和换钥记录。
+3. 在“共享存储”核对挂载范围。动态全节点卷自动纳入新机。若主卷使用指定节点，
+   仅在需要授权时将新机追加到名单，保留原节点。Build 跟随主卷。
+   等待账户同步后，在计算终端核对个人目录和 Build。
+
 ## 账户与服务身份
 
-XIRANG 网页账户是控制平面中的虚拟身份。注册或批准账户不会在任何节点创建
-Linux 登录用户。管理员可在“身份管理”中为之后注册的新账户选择默认用户组，
+XIRANG 网页账户是控制平面身份。启用自动计算账户后，节点按主控名单创建
+受限的 `XIRANG-` 前缀 Linux 账户，供已授权的计算终端和个人目录使用。
+管理员可在“身份管理”中为之后注册的新账户选择默认用户组，
 也可以明确不设置默认组。
 
-原生安装包只创建不可登录的服务身份。网页终端使用用户输入的 SSH 用户名和密码
-登录目标节点；需在主控的 `--terminal-known-hosts` 文件预置可信主机密钥。旧版
+计算终端使用 XIRANG 账户密码。管理员 SSH 使用目标节点的 SSH 用户名和密码。
+两者均需在主控的 `--terminal-known-hosts` 文件预置可信主机密钥。旧版
 Agent PTY 身份 `xirang-operator` 不用于网页 SSH 连接。原生任务默认从 `200000-265535` 分配只在任务
 活动期间使用的临时数字 UID，不写入 `/etc/passwd`。可使用
 `--executor-task-uid-min` 与 `--executor-task-uid-max` 调整范围，但必须避开本机、

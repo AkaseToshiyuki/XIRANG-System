@@ -23,9 +23,11 @@ For public packages, obtain the release verification file through a separate tru
 ```sh
 test -f "$VERIFIER_FILE" &&
   sudo install -D -o root -g root -m 0644 "$VERIFIER_FILE" /etc/xirang/release-signing.pub
-sha256sum /etc/xirang/release-signing.pub
+sudo sha256sum /etc/xirang/release-signing.pub
 ./install.sh --help
 ```
+
+Use a regular file for the verifier. The system installer uses its existing sudo access to read it when the configuration directory has mode `0750`. Staging with `--destdir` runs as the current user and requires a readable verifier for signed packages.
 
 For one local archive you can instead use a digest verified through an independent channel. A checksum downloaded with the package cannot establish trust by itself. Signed updates still require the verification file on each host.
 

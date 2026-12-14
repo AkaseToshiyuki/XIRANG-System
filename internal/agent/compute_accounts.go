@@ -123,6 +123,7 @@ func SyncComputeAccounts(ctx context.Context, directory string, storageOnly bool
 	if err := interactive.ConfigureBoundSSH(ctx, plan.NodeID); err != nil {
 		failures = append(failures, err)
 	}
+	var links interactive.OwnerVolumeLinker
 	for _, desired := range plan.Accounts {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -132,7 +133,7 @@ func SyncComputeAccounts(ctx context.Context, directory string, storageOnly bool
 			continue
 		}
 		provisionErr := provisionSourceVolumes(plan.NodeID, sources, desired)
-		linkErr := interactive.LinkOwnerVolumes(ctx, desired, plan.OwnerVolumes, plan.BuildVolume)
+		linkErr := links.Link(ctx, desired, plan.OwnerVolumes, plan.BuildVolume)
 		if err := errors.Join(provisionErr, linkErr); err != nil {
 			failures = append(failures, err)
 			continue
